@@ -39,10 +39,14 @@ pch_i2c 内の ID 文字列 `808662C1`（出現1回）を `808622C1` に
   レポート側の問題と切り分け済み。次は HID レポート記述子の採取
 - 内蔵ポインタ: 反応するがカーソルが画面上端に張り付く（Y 座標が
   化けている。同じく i2c_hid のレポート解釈側の疑い）
-- バッテリー: acpi_battery ノードは publish されるようになったが、
-  I2C7 配下の BATC._STA が ACPI エラー継続。Cherry Trail の I2C
-  ACPI ID は 808622C1〜C7 の連番で、BATC 用に 808622C7 の追加が
-  次の手とみられる（未実施）
+- バッテリー: acpi_battery ノードは publish されるが中身が取れない。
+  808622C7 の追加（80865AAC と置換、2026-12-30 実施）でも BATC は
+  改善せず。真因は syslog で確定：`No handler for Region [ECRG]
+  [GenericSerialBus]` ― バッテリー／充電器の ACPI メソッド
+  （BAT0._BIF、ADP1._PSR、BATC）は I2C 経由の GenericSerialBus
+  オペレーション領域越しに燃料計を読む設計で、Haiku の ACPI
+  バスマネージャに GenericSerialBus ハンドラ自体が無い。ID パッチの
+  問題ではなく、ACPI 層へのハンドラ新規実装が必要（別課題）
 
 その他の実機状況: 本体内蔵 Wi-Fi（RTL8723BS）は mmc_bus が SDIO
 カードとして認識するがドライバが無くインターフェースにならない
