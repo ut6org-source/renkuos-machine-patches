@@ -9,8 +9,10 @@ BM10 の PS/2 コントローラはエラービットが常時ONになる癖が�
 通常のパケットに 0xfd が混ざるたびに誤判定してデバイスを切り離していた。
 
 ## 修正
-`ps2_dev.cpp` の `ps2_dev_handle_int()` から hot-removal 判定ブロックを
-取り除く（`0001-ps2-disable-hot-removal-check.patch`）。
+`ps2_dev_init()` で SMBIOS 判定（`SHARP Corporation` / `PC-BM Series`）を
+行い、該当機種の時だけ `ps2_dev_handle_int()` の hot-removal 判定を
+スキップする（`0001-ps2-disable-hot-removal-check.patch`）。
+他機種では従来動作のまま。
 
 ## 方法A: インストール後に当てる
 - ビルド: パッチ済みツリーで `jam -q ps2`

@@ -1,34 +1,53 @@
-Subject: nvmm: make nvmm_init() fail immediately (Sharp PC-BM10 quirk)
+Subject: nvmm: do not load on SHARP PC-BM series (quirk)
 
-On the Sharp PC-BM10 (Core i5 M 520), loading the nvmm driver runs
-VMX instructions in the VMX backend init and raises an Invalid Opcode
-exception, kernel-panicking the machine as soon as a program (e.g.
-Wine, which RustDesk runs under) opens the nvmm device. BIOS VT-x is
-enabled; the fault happens anyway.
+On the SHARP PC-BM series (verified on PC-BM10, Core i5 M 520),
+loading the nvmm driver runs VMX instructions in the VMX backend
+init and raises an Invalid Opcode exception, kernel-panicking the
+machine as soon as a program (e.g. Wine, which RustDesk runs under)
+opens the nvmm device. BIOS VT-x is enabled; the fault happens
+anyway.
 
-Make nvmm_init() return ENOTSUP before identifying/initialising any
-backend, so the driver never executes VMX code and fails to load
-cleanly. Virtualisation via nvmm is given up on this machine; Wine
-and RustDesk work without it.
+Detect the machine in init_hardware() (Haiku-side glue) through the
+generic smbios module -- the same idiom as the ACPI bus manager's
+Apple quirk -- and fail the load only on this machine. Other
+machines keep a working nvmm, so a tree patched with this is safe
+to install anywhere.
 
-This is the source-level equivalent of the binary patch (function
-entry overwritten with "mov eax, -1; ret") verified on hardware on
-2026-12-27. Note: both the bin driver and the drivers/dev symlink
-target must be replaced on an installed system, or the package-side
-driver is loaded instead (see README.md in this directory).
+SMBIOS strings verified on real hardware (PC-BM10, 2026-12-29):
+  vendor  "SHARP Corporation"
+  product "PC-BM Series"        (series name, not "PC-BM10")
 
---- a/src/add-ons/kernel/drivers/nvmm/nvmm.c
-+++ b/src/add-ons/kernel/drivers/nvmm/nvmm.c
+This is the source-level equivalent of the binary patch (init
+function entry overwritten with "mov eax, -1; ret") verified on
+hardware on 2026-12-27. Note for post-install application: both
+the bin driver and the drivers/dev symlink target must be replaced
+on an installed system, or the package-side driver is loaded instead
+(see README.md in this directory).
+
+--- a/src/add-ons/kernel/drivers/nvmm/nvmm_haiku.cpp
++++ b/src/add-ons/kernel/drivers/nvmm/nvmm_haiku.cpp
 @@
- int
- nvmm_init(void)
+ #include <Drivers.h>
+ #include <arch/x86/arch_cpu.h>
++#include <drivers/smbios.h>
+@@
+ status_t
+ init_hardware(void)
  {
- 	size_t i, n;
- 
-+	// PC-BM10 quirk: VMX backend init faults with Invalid Opcode
-+	// on this CPU and panics the kernel. Disable nvmm entirely.
-+	return ENOTSUP;
++	// SHARP PC-BM series quirk: the VMX backend init faults with
++	// Invalid Opcode on this machine and panics the kernel when a
++	// program opens the nvmm device. Do not load there at all.
++	smbios_module_info* smbios;
++	if (get_module(SMBIOS_MODULE_NAME, (module_info**)&smbios)
++			== B_OK) {
++		bool isPCBM = smbios->match_vendor_product(
++			"SHARP Corporation", "PC-BM Series");
++		put_module(SMBIOS_MODULE_NAME);
++		if (isPCBM)
++			return B_ERROR;
++	}
 +
- 	nvmm_impl = nvmm_ident();
- 	if (nvmm_impl == NULL)
- 		return ENOTSUP;
+ 	if (nvmm_ident() == NULL) {
+ 		TRACE_ALWAYS("nvmm: CPU not supported\n");
+ 		return B_ERROR;
+ 	}

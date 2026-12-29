@@ -9,9 +9,11 @@ nvmm ドライバが自動ロードされ、VMX バックエンドの初期化�
 実行して例外になる。BIOS の VT-x は有効でも発生する（Core i5 M 520）。
 
 ## 修正
-`nvmm.c` の `nvmm_init()` が最初に ENOTSUP を返して失敗するようにし、
-VMX コードに到達させない（`0001-nvmm-disable-init.patch`）。
-nvmm による仮想化は使えなくなるが、Wine / RustDesk は nvmm 無しで動く。
+Haiku 側グルー `nvmm_haiku.cpp` の `init_hardware()` で SMBIOS 判定
+（`SHARP Corporation` / `PC-BM Series`）を行い、該当機種ではドライバ
+自体をロードしない（`0001-nvmm-disable-init.patch`）。
+他機種では nvmm は通常通り動く。該当機種では nvmm による仮想化は
+使えなくなるが、Wine / RustDesk は nvmm 無しで動く。
 
 ## 方法A: インストール後に当てる
 - ビルド: パッチ済みツリーで `jam -q nvmm`

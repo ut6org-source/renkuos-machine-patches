@@ -1,28 +1,58 @@
-Subject: ps2: disable hot-removal judgement (Sharp PC-BM10 quirk)
+Subject: ps2: skip hot-removal judgement on SHARP PC-BM series (quirk)
 
-On the Sharp PC-BM10 the PS/2 controller keeps an error bit set in
-the interrupt history, so ordinary touchpad packets containing 0xfd
-are misjudged as a hot removal ("ps2: hot removal of ...") and the
-touchpad is detached mid-use.
+On the SHARP PC-BM series (verified on PC-BM10) the PS/2 controller
+keeps an error bit set in the interrupt history, so ordinary touchpad
+packets containing 0xfd are misjudged as a hot removal
+("ps2: hot removal of ...") and the touchpad is detached mid-use.
 
-Remove the hot-removal judgement in ps2_dev_handle_int() so the
-device is never detached by this check. This is the source-level
-equivalent of the 1-byte binary patch (je -> jmp at the 0xfd check)
-that was verified on hardware on 2026-12-26.
+Detect the machine at ps2_dev_init() time through the generic smbios
+module (same idiom as the ACPI bus manager's Apple quirk) and skip
+the hot-removal judgement only there. Other machines keep the
+original behaviour, so a tree patched with this is safe to install
+anywhere.
 
-Machine-specific: this weakens hot-removal detection in general,
-which is acceptable for a fixed internal touchpad.
+SMBIOS strings verified on real hardware (PC-BM10, 2026-12-29):
+  vendor  "SHARP Corporation"
+  product "PC-BM Series"        (series name, not "PC-BM10")
+
+This is the source-level equivalent of the 1-byte binary patch
+(je -> jmp at the 0xfd check) verified on hardware on 2026-12-26.
 
 --- a/src/add-ons/kernel/bus_managers/ps2/ps2_dev.cpp
 +++ b/src/add-ons/kernel/bus_managers/ps2/ps2_dev.cpp
 @@
+ #include <fs/devfs.h>
+ #include <util/AutoLock.h>
++
++#include <drivers/smbios.h>
+ 
+ #include <string.h>
+@@
++static bool sDisableHotRemoval = false;
++
++
+ status_t
+ ps2_dev_init(void)
+ {
++	// SHARP PC-BM series quirk: the PS/2 controller keeps an error
++	// bit set, which makes the hot-removal judgement in
++	// ps2_dev_handle_int() misfire on normal 0xfd packet data and
++	// detach the touchpad. Skip that judgement on this machine.
++	smbios_module_info* smbios;
++	if (get_module(SMBIOS_MODULE_NAME, (module_info**)&smbios) == B_OK) {
++		sDisableHotRemoval = smbios->match_vendor_product(
++			"SHARP Corporation", "PC-BM Series");
++		put_module(SMBIOS_MODULE_NAME);
++	}
++
+ 	ps2_device[0].name = "input/mouse/ps2/0";
+ 	ps2_device[0].active = false;
+ 	ps2_device[0].idx = 0;
+@@
  	if ((flags & PS2_FLAG_KEYB) == 0) {
 -		if (dev->history[0].error && data == 0xfd) {
--			INFO("ps2: hot removal of %s\n", dev->name);
--			ps2_service_notify_device_removed(dev);
--			return B_INVOKE_SCHEDULER;
--		}
-+		// PC-BM10 quirk: the controller keeps an error bit set, so
-+		// this check misfires on normal 0xfd packet data and detaches
-+		// the touchpad. Hot-removal judgement disabled.
- 		if (data == 0x00 && dev->history[1].data == 0xaa
++		if (!sDisableHotRemoval && dev->history[0].error && data == 0xfd) {
+ 			INFO("ps2: hot removal of %s\n", dev->name);
+ 			ps2_service_notify_device_removed(dev);
+ 			return B_INVOKE_SCHEDULER;
+ 		}
