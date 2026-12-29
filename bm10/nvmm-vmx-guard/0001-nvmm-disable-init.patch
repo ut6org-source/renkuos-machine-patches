@@ -1,0 +1,34 @@
+Subject: nvmm: make nvmm_init() fail immediately (Sharp PC-BM10 quirk)
+
+On the Sharp PC-BM10 (Core i5 M 520), loading the nvmm driver runs
+VMX instructions in the VMX backend init and raises an Invalid Opcode
+exception, kernel-panicking the machine as soon as a program (e.g.
+Wine, which RustDesk runs under) opens the nvmm device. BIOS VT-x is
+enabled; the fault happens anyway.
+
+Make nvmm_init() return ENOTSUP before identifying/initialising any
+backend, so the driver never executes VMX code and fails to load
+cleanly. Virtualisation via nvmm is given up on this machine; Wine
+and RustDesk work without it.
+
+This is the source-level equivalent of the binary patch (function
+entry overwritten with "mov eax, -1; ret") verified on hardware on
+2026-12-27. Note: both the bin driver and the drivers/dev symlink
+target must be replaced on an installed system, or the package-side
+driver is loaded instead (see README.md in this directory).
+
+--- a/src/add-ons/kernel/drivers/nvmm/nvmm.c
++++ b/src/add-ons/kernel/drivers/nvmm/nvmm.c
+@@
+ int
+ nvmm_init(void)
+ {
+ 	size_t i, n;
+ 
++	// PC-BM10 quirk: VMX backend init faults with Invalid Opcode
++	// on this CPU and panics the kernel. Disable nvmm entirely.
++	return ENOTSUP;
++
+ 	nvmm_impl = nvmm_ident();
+ 	if (nvmm_impl == NULL)
+ 		return ENOTSUP;

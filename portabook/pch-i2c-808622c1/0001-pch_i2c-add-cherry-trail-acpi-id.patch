@@ -1,0 +1,22 @@
+Subject: pch_i2c: add Cherry Trail ACPI ID 808622C1
+
+The ACPI ID table in pch_i2c_acpi.cpp contains 808662C1 but not
+808622C1, which is the ACPI HID of the Cherry Trail LPSS I2C
+controllers (Bay Trail's 80860F41 is already present). On Cherry
+Trail machines (e.g. King Jim PortaBook XMC10, Atom x7-Z8700) the
+I2C controllers are therefore never claimed, and I2C-HID devices
+behind them (internal keyboard/pointer) cannot work.
+
+Add 808622C1 alongside the existing entry instead of replacing it,
+in case 808662C1 was intended for another device.
+
+Not yet tested on hardware; prepared from source inspection
+2026-12-23 against RenkuOS/Source main.
+
+--- a/src/add-ons/kernel/busses/i2c/pch/pch_i2c_acpi.cpp
++++ b/src/add-ons/kernel/busses/i2c/pch/pch_i2c_acpi.cpp
+@@
+ {"80860F41", PCH_ATOM},
+ {"808662C1", PCH_ATOM},
++{"808622C1", PCH_ATOM},
+ {"AMD0010", PCH_ATOM},

@@ -1,0 +1,28 @@
+Subject: ps2: disable hot-removal judgement (Sharp PC-BM10 quirk)
+
+On the Sharp PC-BM10 the PS/2 controller keeps an error bit set in
+the interrupt history, so ordinary touchpad packets containing 0xfd
+are misjudged as a hot removal ("ps2: hot removal of ...") and the
+touchpad is detached mid-use.
+
+Remove the hot-removal judgement in ps2_dev_handle_int() so the
+device is never detached by this check. This is the source-level
+equivalent of the 1-byte binary patch (je -> jmp at the 0xfd check)
+that was verified on hardware on 2026-12-26.
+
+Machine-specific: this weakens hot-removal detection in general,
+which is acceptable for a fixed internal touchpad.
+
+--- a/src/add-ons/kernel/bus_managers/ps2/ps2_dev.cpp
++++ b/src/add-ons/kernel/bus_managers/ps2/ps2_dev.cpp
+@@
+ 	if ((flags & PS2_FLAG_KEYB) == 0) {
+-		if (dev->history[0].error && data == 0xfd) {
+-			INFO("ps2: hot removal of %s\n", dev->name);
+-			ps2_service_notify_device_removed(dev);
+-			return B_INVOKE_SCHEDULER;
+-		}
++		// PC-BM10 quirk: the controller keeps an error bit set, so
++		// this check misfires on normal 0xfd packet data and detaches
++		// the touchpad. Hot-removal judgement disabled.
+ 		if (data == 0x00 && dev->history[1].data == 0xaa
