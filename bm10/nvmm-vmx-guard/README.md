@@ -8,6 +8,16 @@ PANIC は VMX 命令実行時の Invalid Opcode 例外。
 nvmm ドライバが自動ロードされ、VMX バックエンドの初期化で VMX 命令を
 実行して例外になる。BIOS の VT-x は有効でも発生する（Core i5 M 520）。
 
+## 追記（2026-12-30）: BM10 固有ではない
+PortaBook XMC10（Atom x7-Z8700）でも同一バイナリ（SHA-256 一致）の
+nvmm が全く同じ vmx_init Invalid Opcode パニックを起こした
+（/dev 走査時のドライバロードが引き金）。実機では BM10 と同じ
+バイナリパッチを non-packaged の bin／dev 両方に適用し、ドライバ
+走査でパニックしないことを確認済み。つまりこの quirk は
+「SHARP PC-BM Series」固有ではなく、vmx_init が落ちる機種一般の
+問題。SMBIOS ゲートの対象範囲は再検討が要る（少なくとも PortaBook
+も含めるか、失敗する機種の条件を CPU/環境側で切り分けるか）。
+
 ## 修正
 Haiku 側グルー `nvmm_haiku.cpp` の `init_hardware()` で SMBIOS 判定
 （`SHARP Corporation` / `PC-BM Series`）を行い、該当機種ではドライバ
