@@ -55,8 +55,11 @@ PortaBook の ACPI ID 追加は、該当コントローラが無いマシンで�
 | マシン | パッチ | 状態 |
 |---|---|---|
 | Sharp PC-BM10 | [ps2-hotremoval](bm10/ps2-hotremoval/) ― タッチパッド hot-removal 誤判定の無効化 | 実機検証済み（2026-12-26） |
-| Sharp PC-BM10 | [nvmm-vmx-guard](bm10/nvmm-vmx-guard/) ― nvmm 初期化を即失敗させ VMX 命令パニックを回避 | 実機検証済み（2026-12-27） |
-| KING JIM PortaBook XMC10 | [pch-i2c-808622c1](portabook/pch-i2c-808622c1/) ― Cherry Trail I2C ACPI ID 追加（内蔵キーボード用） | 実機未検証 |
+| Sharp PC-BM10 | [nvmm-vmx-guard](bm10/nvmm-vmx-guard/) ― nvmm 初期化を即失敗させ VMX 命令パニックを回避 | 実機検証済み（2026-12-27）。PortaBook でも同一事象を確認し同一バイナリへ対処済み（2026-12-30） |
+| KING JIM PortaBook XMC10 | [pch-i2c-808622c1](portabook/pch-i2c-808622c1/) ― Cherry Trail I2C ACPI ID 追加 808622C1–C7（内蔵キーボード／バッテリー用） | 実機検証済み（2026-12-30、ソースビルド版に移行） |
+| KING JIM PortaBook XMC10 | [i2c-hid-kingjim-fixup](portabook/i2c-hid-kingjim-fixup/) ― HID 記述子の Logical Maximum 誤りを fixup（¥／ろ キー） | 実機検証済み（2026-12-30） |
+| KING JIM PortaBook XMC10 | [i2c-hid-pointer-repeat-fix](portabook/i2c-hid-pointer-repeat-fix/) ― ポインタの同一レポート繰り返しを抑制（カーソル暴走対策） | 実機検証済み（2026-12-30） |
+| KING JIM PortaBook XMC10 | [rtwn-sdio-8723bs-ids](portabook/rtwn-sdio-8723bs-ids/) ― RTL8723BS の SDIO デバイス ID 追加（内蔵 Wi-Fi） | 実機検証済み（2026-12-30） |
 
 ## 動作確認ビルド
 
