@@ -1,0 +1,131 @@
+--- a/src/add-ons/kernel/drivers/input/hid_shared/ProtocolHandler.h
++++ b/src/add-ons/kernel/drivers/input/hid_shared/ProtocolHandler.h
+@@ -31,6 +31,14 @@
+ 			void				SetPublishPath(char *publishPath);
+ 			const char *		PublishPath() { return fPublishPath; }
+ 
++			// Quirk hook for devices that keep presenting their
++			// last report when they are polled without an input
++			// ready line: a relative handler may then drop exact
++			// repeats of the previously delivered report instead
++			// of applying the same movement again. The base class
++			// ignores it.
++			virtual void SetSuppressRepeatedReports(bool suppress) {}
++
+ 	static	void				AddHandlers(HIDDevice &device,
+ 									ProtocolHandler *&handlerList,
+ 									uint32 &handlerCount);
+--- a/src/add-ons/kernel/drivers/input/hid_shared/MouseProtocolHandler.h
++++ b/src/add-ons/kernel/drivers/input/hid_shared/MouseProtocolHandler.h
+@@ -28,12 +28,21 @@
+ 	virtual	status_t			Control(uint32 *cookie, uint32 op, void *buffer,
+ 									size_t length);
+ 
++			virtual void SetSuppressRepeatedReports(bool suppress);
++
+ private:
+ 			status_t			_ReadReport(void *buffer, uint32 *cookie);
+ 
+ 			HIDReport &			fReport;
+ 			MouseReportDecoder	fDecoder;
+ 			int32				fReadErrors;
++			bool				fSuppressRepeatedReports;
++			bool				fHasPreviousMovement;
++			uint32				fPreviousButtons;
++			int32				fPreviousXDelta;
++			int32				fPreviousYDelta;
++			int32				fPreviousWheelYDelta;
++			int32				fPreviousWheelXDelta;
+ };
+ 
+ #endif // USB_MOUSE_PROTOCOL_HANDLER_H
+--- a/src/add-ons/kernel/drivers/input/hid_shared/MouseProtocolHandler.cpp
++++ b/src/add-ons/kernel/drivers/input/hid_shared/MouseProtocolHandler.cpp
+@@ -29,13 +29,27 @@
+ 	ProtocolHandler(report.Device(), "input/mouse/" DEVICE_PATH_SUFFIX "/", 0),
+ 	fReport(report),
+ 	fDecoder(collection, report),
+-	fReadErrors(0)
++	fReadErrors(0),
++	fSuppressRepeatedReports(false),
++	fHasPreviousMovement(false),
++	fPreviousButtons(0),
++	fPreviousXDelta(0),
++	fPreviousYDelta(0),
++	fPreviousWheelYDelta(0),
++	fPreviousWheelXDelta(0)
+ {
+ 	TRACE("mouse device, report id: %u\n", report.ID());
+ }
+ 
+ 
+ void
++MouseProtocolHandler::SetSuppressRepeatedReports(bool suppress)
++{
++	fSuppressRepeatedReports = suppress;
++}
++
++
++void
+ MouseProtocolHandler::AddHandlers(HIDDevice &device, HIDCollection &collection,
+ 	ProtocolHandler *&handlerList)
+ {
+@@ -196,10 +210,36 @@
+ 	}
+ 
+ 	*(mouse_movement *)buffer = fDecoder.Decode(system_time());
++	mouse_movement *movement = (mouse_movement *)buffer;
++
++	// A device that is polled without an input ready line may keep
++	// presenting its last report, so the same movement would be
++	// applied over and over and the cursor would run to an edge of
++	// the screen. When the transport asks for it, drop a report
++	// that exactly repeats the previously delivered one and wait
++	// for a fresh report instead. A movement that is really held
++	// jitters in its values, so this does not eat real input.
++	bool repeated = fSuppressRepeatedReports && fHasPreviousMovement
++		&& movement->buttons == fPreviousButtons
++		&& movement->xdelta == fPreviousXDelta
++		&& movement->ydelta == fPreviousYDelta
++		&& movement->wheel_ydelta == fPreviousWheelYDelta
++		&& movement->wheel_xdelta == fPreviousWheelXDelta;
++	if (!repeated) {
++		fPreviousButtons = movement->buttons;
++		fPreviousXDelta = movement->xdelta;
++		fPreviousYDelta = movement->ydelta;
++		fPreviousWheelYDelta = movement->wheel_ydelta;
++		fPreviousWheelXDelta = movement->wheel_xdelta;
++		fHasPreviousMovement = true;
++	}
+ 
+ 	if (ownReportArrived)
+ 		fReport.DoneProcessing();
+ 
++	if (repeated)
++		return B_BUSY;
++
+ 	TRACE("got mouse report\n");
+ 	return B_OK;
+ }
+--- a/src/add-ons/kernel/drivers/input/i2c_hid/HIDDevice.cpp
++++ b/src/add-ons/kernel/drivers/input/i2c_hid/HIDDevice.cpp
+@@ -261,6 +261,19 @@
+ 
+ 	ProtocolHandler::AddHandlers(*this, fProtocolHandlerList,
+ 		fProtocolHandlerCount);
++
++	// KINGJIM XMC10 pointing stick quirk: this device has no input
++	// ready line, so it is polled, and it keeps presenting its last
++	// sample. After the stick is released, the last movement is read
++	// again and again and the cursor runs to an edge of the screen.
++	// A stick that is really deflected jitters in its samples, so
++	// let the mouse handler drop exact repeats for this device.
++	if (fDescriptor.wVendorID == 0x8566
++		&& fDescriptor.wProductID == 0x0101) {
++		for (uint32 i = 0; i < fProtocolHandlerCount; i++)
++			ProtocolHandlerAt(i)->SetSuppressRepeatedReports(true);
++	}
++
+ 	fStatus = B_OK;
+ }
+ 
