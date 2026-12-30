@@ -60,5 +60,4 @@ pch_i2c 内の ID 文字列 `808662C1`（出現1回）を `808622C1` に
 （ただしツリーの realtekwifi/rtwn に RTL8723B の SDIO フロント
 エンドとファームウェア定義あり、実現ルート調査中）。通信は
 BUFFALO WLI-UC-GNM2（Ralink RT3070）USB ドングル経由。有線
-（AX88179）は xHCI 転送エラーで通信不可（別件）。SSH 接続可
-（192.168.11.20、鍵は ~/config/settings/ssh/authorized_keys）。
+（AX88179）は xHCI 転送エラーで通信不可（別件）。SSH 接続可。
