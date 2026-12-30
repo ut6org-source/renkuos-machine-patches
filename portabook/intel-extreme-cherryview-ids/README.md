@@ -78,3 +78,7 @@ PP シーケンサ（未使用）、DSI DCS（VBT の MIPI シーケンスに
 実効がないため、使う意味はない（害もない）。
 残る唯一の可能性は DSI コマンド経路を新規実装してパネル IC に
 DCS 輝度コマンドを送ることだが、パネルが応じるかは未検証。
+
+## 追記（同日深夜）
+輝度は Crystal Cove PMIC 経由で実現した。
+`portabook/intel-extreme-pmic-backlight/` を参照。

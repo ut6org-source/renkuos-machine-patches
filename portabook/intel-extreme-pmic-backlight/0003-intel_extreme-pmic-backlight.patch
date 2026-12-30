@@ -1,0 +1,496 @@
+diff --git a/src/add-ons/kernel/drivers/graphics/intel_extreme/Jamfile b/src/add-ons/kernel/drivers/graphics/intel_extreme/Jamfile
+index afe23c8f..29ee66cc 100644
+--- a/src/add-ons/kernel/drivers/graphics/intel_extreme/Jamfile
++++ b/src/add-ons/kernel/drivers/graphics/intel_extreme/Jamfile
+@@ -5,6 +5,8 @@ UsePrivateHeaders [ FDirName graphics vesa ] ;
+ UsePrivateHeaders [ FDirName graphics common ] ;
+ UsePrivateHeaders graphics ;
+ UsePrivateKernelHeaders ;
++SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) $(DOTDOT) $(DOTDOT) bus_managers acpi acpica include ] ;
++SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) $(DOTDOT) $(DOTDOT) bus_managers acpi acpica include platform ] ;
+ 
+ KernelAddon intel_extreme :
+ 	bios.cpp
+diff --git a/src/add-ons/kernel/drivers/graphics/intel_extreme/device.cpp b/src/add-ons/kernel/drivers/graphics/intel_extreme/device.cpp
+index a906483b..cbf3adde 100644
+--- a/src/add-ons/kernel/drivers/graphics/intel_extreme/device.cpp
++++ b/src/add-ons/kernel/drivers/graphics/intel_extreme/device.cpp
+@@ -187,6 +187,287 @@ dump_pipe_info(int argc, char** argv)
+ //	#pragma mark - Device Hooks
+ 
+ 
++//	#pragma mark - PMIC backlight
++
++
++#include <ACPI.h>
++
++extern "C" {
++#	include "acpi.h"
++}
++
++#include <device_manager.h>
++#include <private/i2c/i2c.h>
++
++
++// Some CherryView designs wire the panel backlight to the PWM of the
++// platform PMIC (a Crystal Cove family part, ACPI HID INT33FD, or the
++// related INT33F5) instead of the GPU's own backlight PWM. The PMIC
++// sits on one of the PCH I2C buses; its backlight block is a clock
++// divider, a brightness level register and an enable switch. All
++// accesses go through the I2C device interface of the PMIC's device
++// node. The probe is lazy, on the first brightness ioctl: by then the
++// device tree has long been fully scanned, unlike at driver load time.
++
++#define PMIC_REG_PWM_CLOCK_DIVIDER	0x4b
++#define PMIC_REG_BRIGHTNESS			0x4e
++#define PMIC_REG_ENABLE				0x51
++
++
++static status_t
++pmic_backlight_read(intel_info& info, uint8 reg, uint8* _value)
++{
++	i2c_device_interface* i2c
++		= (i2c_device_interface*)info.pmic_i2c_interface;
++	i2c_device cookie = (i2c_device)info.pmic_i2c_cookie;
++
++	status_t status = i2c->acquire_bus(cookie);
++	if (status != B_OK)
++		return status;
++	status = i2c->exec_command(cookie, I2C_OP_READ_STOP, &reg, 1, _value,
++		1);
++	i2c->release_bus(cookie);
++	return status;
++}
++
++
++static status_t
++pmic_backlight_write(intel_info& info, uint8 reg, uint8 value)
++{
++	i2c_device_interface* i2c
++		= (i2c_device_interface*)info.pmic_i2c_interface;
++	i2c_device cookie = (i2c_device)info.pmic_i2c_cookie;
++
++	uint8 command[2] = { reg, value };
++	status_t status = i2c->acquire_bus(cookie);
++	if (status != B_OK)
++		return status;
++	status = i2c->exec_command(cookie, I2C_OP_WRITE_STOP, command,
++		sizeof(command), NULL, 0);
++	i2c->release_bus(cookie);
++	return status;
++}
++
++
++namespace {
++
++struct PmicCrsContext {
++	bool	found;
++	uint16	slaveAddress;
++};
++
++
++acpi_status
++PmicCrsCallback(ACPI_RESOURCE* resource, void* _context)
++{
++	PmicCrsContext* context = (PmicCrsContext*)_context;
++	if (resource->Type == ACPI_RESOURCE_TYPE_SERIAL_BUS
++			&& resource->Data.CommonSerialBus.Type
++				== ACPI_RESOURCE_SERIAL_TYPE_I2C) {
++		context->found = true;
++		context->slaveAddress
++			= resource->Data.I2cSerialBus.SlaveAddress;
++	}
++	return AE_OK;
++}
++
++
++struct PmicWalkFrame {
++	device_node*	parent;
++	device_node*	child;
++};
++
++
++//! Finds the I2C device node of the PMIC and takes over its driver.
++//! On success the reference to the node is kept (in \a _node): the node
++//! describes a soldered-down ACPI device that exists for the whole
++//! uptime, and the graphics driver is never unloaded in practice.
++device_node*
++PmicFindNode(device_manager_info* manager, const char* hid,
++	uint16 slaveAddress, i2c_device_interface** _i2c, i2c_device* _cookie)
++{
++	// An empty attribute list matches every child; NULL matches none.
++	const device_attr anyChild[] = { { NULL } };
++
++	device_node* root = manager->get_root_node();
++	if (root == NULL)
++		return NULL;
++
++	PmicWalkFrame frames[16];
++	int count = 0;
++	frames[count].parent = root;
++	frames[count].child = NULL;
++	count++;
++
++	device_node* found = NULL;
++	while (count > 0 && found == NULL) {
++		PmicWalkFrame& frame = frames[count - 1];
++		if (manager->get_next_child_node(frame.parent, anyChild,
++				&frame.child) != B_OK) {
++			// the manager released the previous child for us
++			frame.child = NULL;
++			count--;
++			continue;
++		}
++
++		device_node* node = frame.child;
++		const char* bus = NULL;
++		manager->get_attr_string(node, B_DEVICE_BUS, &bus, false);
++		if (bus != NULL && strcmp(bus, "i2c") == 0) {
++			const char* nodeHid = NULL;
++			uint16 nodeAddress = 0;
++			manager->get_attr_string(node, ACPI_DEVICE_HID_ITEM, &nodeHid,
++				false);
++			manager->get_attr_uint16(node, I2C_DEVICE_SLAVE_ADDR_ITEM,
++				&nodeAddress, false);
++			if (nodeHid != NULL && strcmp(nodeHid, hid) == 0
++					&& nodeAddress == slaveAddress) {
++				i2c_device_interface* i2c = NULL;
++				i2c_device cookie = NULL;
++				if (manager->get_driver(node,
++						(driver_module_info**)&i2c, (void**)&cookie)
++							== B_OK
++						&& i2c != NULL) {
++					*_i2c = i2c;
++					*_cookie = cookie;
++					found = node;
++					break;
++				}
++			}
++		}
++
++		if (count < (int)B_COUNT_OF(frames)) {
++			frames[count].parent = node;
++			frames[count].child = NULL;
++			count++;
++		}
++	}
++
++	// Release the references the iteration left with us, except the
++	// one of the found node, which the caller keeps.
++	for (int i = 0; i < count; i++) {
++		if (frames[i].child != NULL && frames[i].child != found)
++			manager->put_node(frames[i].child);
++	}
++	manager->put_node(root);
++	return found;
++}
++
++}	// namespace
++
++
++//! Probes for a Crystal Cove family PMIC and its backlight registers.
++//! The result is cached in the intel_info. Caller must hold gLock.
++static status_t
++pmic_backlight_probe(intel_info& info)
++{
++	if (info.pmic_backlight_state != 0)
++		return info.pmic_backlight_state > 0 ? B_OK : B_NOT_SUPPORTED;
++
++	info.pmic_backlight_state = -1;
++
++	static const char* const kPmicHids[] = { "INT33FD", "INT33F5" };
++
++	acpi_module_info* acpi = NULL;
++	if (get_module(B_ACPI_MODULE_NAME, (module_info**)&acpi) != B_OK
++			|| acpi == NULL) {
++		return B_NOT_SUPPORTED;
++	}
++
++	const char* foundHid = NULL;
++	uint16 slaveAddress = 0;
++	for (size_t i = 0; i < B_COUNT_OF(kPmicHids) && foundHid == NULL;
++			i++) {
++		char path[128];
++		if (acpi->get_device(kPmicHids[i], 0, path, sizeof(path))
++				!= B_OK) {
++			continue;
++		}
++		acpi_handle handle = NULL;
++		if (acpi->get_handle(NULL, path, &handle) != B_OK
++				|| handle == NULL) {
++			continue;
++		}
++		PmicCrsContext context = { false, 0 };
++		acpi->walk_resources(handle, (char*)"_CRS", PmicCrsCallback,
++			&context);
++		if (context.found) {
++			foundHid = kPmicHids[i];
++			slaveAddress = context.slaveAddress;
++		}
++	}
++	put_module(B_ACPI_MODULE_NAME);
++	if (foundHid == NULL)
++		return B_NOT_SUPPORTED;
++
++	device_manager_info* manager = NULL;
++	if (get_module(B_DEVICE_MANAGER_MODULE_NAME, (module_info**)&manager)
++			!= B_OK || manager == NULL) {
++		return B_NOT_SUPPORTED;
++	}
++
++	i2c_device_interface* i2c = NULL;
++	i2c_device cookie = NULL;
++	device_node* node = PmicFindNode(manager, foundHid, slaveAddress,
++		&i2c, &cookie);
++	put_module(B_DEVICE_MANAGER_MODULE_NAME);
++	if (node == NULL)
++		return B_NOT_SUPPORTED;
++
++	info.pmic_i2c_interface = i2c;
++	info.pmic_i2c_cookie = cookie;
++	info.pmic_node = node;
++
++	// The probe is only trusted when the backlight registers answer.
++	uint8 level = 0;
++	uint8 enable = 0;
++	if (pmic_backlight_read(info, PMIC_REG_BRIGHTNESS, &level) != B_OK
++			|| pmic_backlight_read(info, PMIC_REG_ENABLE, &enable)
++				!= B_OK) {
++		// keep the node (and its reference) for bookkeeping, but do
++		// not use an interface whose registers do not answer
++		info.pmic_i2c_interface = NULL;
++		info.pmic_i2c_cookie = NULL;
++		return B_NOT_SUPPORTED;
++	}
++
++	info.pmic_backlight_state = 1;
++	TRACE("PMIC backlight: %s at I2C 0x%02x, level %u, enable 0x%02x\n",
++		foundHid, slaveAddress, level, enable);
++	return B_OK;
++}
++
++
++//! Sets the PMIC backlight level (0-255), switching the backlight on
++//! first if it is off. Caller must hold gLock.
++static status_t
++pmic_backlight_set_level(intel_info& info, uint8 level)
++{
++	status_t status = pmic_backlight_probe(info);
++	if (status != B_OK)
++		return status;
++
++	uint8 enable = 0;
++	status = pmic_backlight_read(info, PMIC_REG_ENABLE, &enable);
++	if (status != B_OK)
++		return status;
++
++	if ((enable & 0x01) == 0) {
++		// backlight is off: divider first, then the level, then on
++		status = pmic_backlight_write(info, PMIC_REG_PWM_CLOCK_DIVIDER,
++			0xff);
++		if (status == B_OK)
++			status = pmic_backlight_write(info, PMIC_REG_BRIGHTNESS,
++				level);
++		if (status == B_OK)
++			status = pmic_backlight_write(info, PMIC_REG_ENABLE, 0x01);
++		return status;
++	}
++
++	return pmic_backlight_write(info, PMIC_REG_BRIGHTNESS, level);
++}
++
++
+ static status_t
+ device_open(const char* name, uint32 /*flags*/, void** _cookie)
+ {
+@@ -337,6 +618,37 @@ device_ioctl(void* data, uint32 op, void* buffer, size_t bufferLength)
+ 			break;
+ 		}
+ 
++		case INTEL_GET_BRIGHTNESS_PMIC:
++		case INTEL_SET_BRIGHTNESS_PMIC:
++		{
++			intel_brightness_pmic brightnessPmic;
++			if (user_memcpy(&brightnessPmic, buffer,
++					sizeof(brightnessPmic)) < B_OK)
++				return B_BAD_ADDRESS;
++
++			if (brightnessPmic.magic != INTEL_PRIVATE_DATA_MAGIC)
++				break;
++
++			mutex_lock(&gLock);
++			status_t status;
++			if (op == INTEL_GET_BRIGHTNESS_PMIC) {
++				uint8 level = 0;
++				status = pmic_backlight_probe(*info);
++				if (status == B_OK)
++					status = pmic_backlight_read(*info,
++						PMIC_REG_BRIGHTNESS, &level);
++				if (status == B_OK) {
++					brightnessPmic.level = level;
++					status = user_memcpy(buffer, &brightnessPmic,
++						sizeof(brightnessPmic));
++				}
++			} else
++				status = pmic_backlight_set_level(*info,
++					brightnessPmic.level);
++			mutex_unlock(&gLock);
++			return status;
++		}
++
+ 		case INTEL_GET_BRIGHTNESS_LEGACY:
+ 		case INTEL_SET_BRIGHTNESS_LEGACY:
+ 		{
+diff --git a/src/add-ons/kernel/drivers/graphics/intel_extreme/intel_extreme_private.h b/src/add-ons/kernel/drivers/graphics/intel_extreme/intel_extreme_private.h
+index ab86d4cf..231bec76 100644
+--- a/src/add-ons/kernel/drivers/graphics/intel_extreme/intel_extreme_private.h
++++ b/src/add-ons/kernel/drivers/graphics/intel_extreme/intel_extreme_private.h
+@@ -50,6 +50,17 @@ struct intel_info {
+ 
+ 	thread_id		hotplug_thread;
+ 	sem_id			hotplug_sem;
++
++	// PMIC backlight state (Crystal Cove family), probed lazily by
++	// device.cpp on the first brightness ioctl. The pointers are an
++	// i2c_device_interface, an i2c_device and the PMIC's device_node;
++	// they are opaque here so this header does not need the I2C and
++	// device manager headers.
++	int32			pmic_backlight_state;
++		// 0 = not probed yet, 1 = present, -1 = not present
++	void*			pmic_i2c_interface;
++	void*			pmic_i2c_cookie;
++	void*			pmic_node;
+ };
+ 
+ 
+--- a/headers/private/graphics/intel_extreme/intel_extreme.h
++++ b/headers/private/graphics/intel_extreme/intel_extreme.h
+@@ -544,7 +544,9 @@
+ 	INTEL_ALLOCATE_GRAPHICS_MEMORY,
+ 	INTEL_FREE_GRAPHICS_MEMORY,
+ 	INTEL_GET_BRIGHTNESS_LEGACY,
+-	INTEL_SET_BRIGHTNESS_LEGACY
++	INTEL_SET_BRIGHTNESS_LEGACY,
++	INTEL_GET_BRIGHTNESS_PMIC,
++	INTEL_SET_BRIGHTNESS_PMIC
+ };
+ 
+ // retrieve the area_id of the kernel/accelerant shared info
+@@ -574,6 +576,12 @@
+ 	uint8	lpc;
+ };
+ 
++// brightness through a Crystal Cove family PMIC on the I2C bus
++struct intel_brightness_pmic {
++	uint32	magic;
++	uint8	level;
++};
++
+ //----------------------------------------------------------
+ // Register definitions, taken from X driver
+ 
+--- a/src/add-ons/accelerants/intel_extreme/mode.cpp
++++ b/src/add-ons/accelerants/intel_extreme/mode.cpp
+@@ -1073,57 +1073,6 @@
+ }
+ 
+ 
+-//! Program the ValleyView/CherryView backlight PWM if the firmware left it off.
+-/*! On machines whose firmware drives the panel through the GOP (typical for
+-	CherryView tablets), the display backlight PWM is never programmed: the
+-	period reads 0 and the PWM is disabled, so the panel stays at whatever
+-	brightness the panel defaults to and brightness control reports
+-	B_UNSUPPORTED. When the VBT says the panel backlight is controlled by the
+-	display PWM, program the period from the VBT backlight frequency and
+-	enable the PWM. The CherryView PWM input clock is the 19.2 MHz S0IX
+-	clock, divided by 16, or by 128 when the CBR clock mux selects the raw
+-	clock (also 19.2 MHz on CherryView). Start at full duty: the panel is
+-	currently lit, so keep it that way.
+-*/
+-static void
+-vlv_ensure_backlight_pwm()
+-{
+-	if (!gInfo->shared_info->device_type.InGroup(INTEL_GROUP_CHV))
+-		return;
+-
+-	if ((read32(MCH_BLC_PWM_CTL) >> 16) != 0)
+-		return;
+-		// already programmed, by the firmware or by a previous call
+-
+-	uint32 frequency = gInfo->shared_info->panel_pwm_freq_hz;
+-	if (frequency == 0)
+-		frequency = 200;
+-
+-	uint32 divider = 16;
+-	if ((read32(CBR1_VLV) & CBR_PWM_CLOCK_MUX_SELECT) != 0)
+-		divider = 128;
+-
+-	uint32 period = (19200000 + frequency * divider / 2) / (frequency * divider);
+-	if (period == 0 || period > 0xffff)
+-		return;
+-
+-	uint32 ctl2 = read32(VLV_BLC_PWM_CTL2);
+-	if ((ctl2 & BLM_PWM_ENABLE) != 0)
+-		write32(VLV_BLC_PWM_CTL2, ctl2 & ~BLM_PWM_ENABLE);
+-
+-	write32(MCH_BLC_PWM_CTL, (period << 16) | period);
+-
+-	ctl2 &= BLM_POLARITY_I965;
+-	write32(VLV_BLC_PWM_CTL2, ctl2);
+-	read32(VLV_BLC_PWM_CTL2);
+-		// posting read
+-	write32(VLV_BLC_PWM_CTL2, ctl2 | BLM_PWM_ENABLE);
+-
+-	TRACE("%s: programmed backlight PWM: period %" B_PRIu32 " for %" B_PRIu32
+-		" Hz (CTL=%08" B_PRIx32 ", CTL2=%08" B_PRIx32 ")\n", __func__, period,
+-		frequency, read32(MCH_BLC_PWM_CTL), read32(VLV_BLC_PWM_CTL2));
+-}
+-
+ 
+ static const bigtime_t kMonitorCommandInterval = 50000;
+ 	// DDC/CI: what a monitor needs between two commands
+@@ -1288,7 +1237,24 @@
+ 			return set_monitor_brightness(brightness);
+ 	}
+ 
+-	vlv_ensure_backlight_pwm();
++	// Some CherryView machines wire the panel backlight to the PWM of
++	// a Crystal Cove family PMIC instead of the GPU's own PWM. The
++	// kernel driver talks to the PMIC over I2C; if there is none, this
++	// fails and the GPU registers below are used as before. Keep the
++	// level at least at 1, so the panel never goes fully dark here.
++	{
++		intel_brightness_pmic brightnessPmic;
++		brightnessPmic.magic = INTEL_PRIVATE_DATA_MAGIC;
++		uint32 level = (uint32)(brightness * 255.0f + 0.5f);
++		if (level < 1)
++			level = 1;
++		if (level > 255)
++			level = 255;
++		brightnessPmic.level = (uint8)level;
++		if (ioctl(gInfo->device, INTEL_SET_BRIGHTNESS_PMIC,
++				&brightnessPmic, sizeof(brightnessPmic)) == B_OK)
++			return B_OK;
++	}
+ 
+ 	intel_lpt_ensure_pch_override();
+ 
+@@ -1380,7 +1346,17 @@
+ 		}
+ 	}
+ 
+-	vlv_ensure_backlight_pwm();
++	// PMIC backlight, as in intel_set_brightness().
++	{
++		intel_brightness_pmic brightnessPmic;
++		brightnessPmic.magic = INTEL_PRIVATE_DATA_MAGIC;
++		brightnessPmic.level = 0;
++		if (ioctl(gInfo->device, INTEL_GET_BRIGHTNESS_PMIC,
++				&brightnessPmic, sizeof(brightnessPmic)) == B_OK) {
++			*brightness = brightnessPmic.level / 255.0f;
++			return B_OK;
++		}
++	}
+ 
+ 	intel_lpt_ensure_pch_override();
+ 
