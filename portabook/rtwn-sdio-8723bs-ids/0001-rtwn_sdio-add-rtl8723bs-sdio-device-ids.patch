@@ -1,0 +1,41 @@
+diff --git a/src/add-ons/kernel/drivers/network/wlan/realtekwifi/dev/rtwn/sdio/rtwn_sdio_attach.c b/src/add-ons/kernel/drivers/network/wlan/realtekwifi/dev/rtwn/sdio/rtwn_sdio_attach.c
+index ceb109e9..8dcb99ef 100644
+--- a/src/add-ons/kernel/drivers/network/wlan/realtekwifi/dev/rtwn/sdio/rtwn_sdio_attach.c
++++ b/src/add-ons/kernel/drivers/network/wlan/realtekwifi/dev/rtwn/sdio/rtwn_sdio_attach.c
+@@ -142,18 +142,33 @@ rtwn_sdio_attach_methods(struct rtwn_softc *sc)
+ }
+ 
+ 
++/*
++ * SDIO device IDs used by RTL8723BS cards. The chip is the same in all
++ * of them; only the SDIO device ID differs between card vendors.
++ */
++static const uint16_t rtwn_sdio_rtl8723bs_devices[] = {
++	0x0523, 0x0525, 0x0623, 0x0626, 0x0627, RTWN_SDIO_DEVICE_RTL8723BS
++};
++
++
+ static int
+ rtwn_sdio_probe(device_t dev)
+ {
+ 	struct sdio_attach_args *args = device_get_ivars(dev);
++	int i;
+ 
+ 	if (args == NULL || args->vendor != RTWN_SDIO_VENDOR_REALTEK
+-	    || args->device != RTWN_SDIO_DEVICE_RTL8723BS
+ 	    || args->function != 1)
+ 		return (ENXIO);
+ 
+-	device_set_desc(dev, "Realtek RTL8723BS");
+-	return (BUS_PROBE_DEFAULT);
++	for (i = 0; i < (int)nitems(rtwn_sdio_rtl8723bs_devices); i++) {
++		if (args->device == rtwn_sdio_rtl8723bs_devices[i]) {
++			device_set_desc(dev, "Realtek RTL8723BS");
++			return (BUS_PROBE_DEFAULT);
++		}
++	}
++
++	return (ENXIO);
+ }
+ 
+ 
