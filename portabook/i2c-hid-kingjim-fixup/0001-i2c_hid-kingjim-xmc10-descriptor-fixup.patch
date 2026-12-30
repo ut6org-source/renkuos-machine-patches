@@ -1,0 +1,25 @@
+diff --git a/src/add-ons/kernel/drivers/input/i2c_hid/HIDDevice.cpp b/src/add-ons/kernel/drivers/input/i2c_hid/HIDDevice.cpp
+index a0ef8ec2..03e71ab9 100644
+--- a/src/add-ons/kernel/drivers/input/i2c_hid/HIDDevice.cpp
++++ b/src/add-ons/kernel/drivers/input/i2c_hid/HIDDevice.cpp
+@@ -98,6 +98,20 @@ HIDDevice::HIDDevice(uint16 descriptorAddress, i2c_device_interface* i2c,
+ 	}
+ #endif
+ 
++	// KINGJIM XMC10 keyboard quirk: the report descriptor caps the
++	// key array Logical Maximum at 101 (0x65) or 106 (0x6a), so the
++	// Japanese International1 (Ro) and International3 (Yen) usages
++	// (0x87 / 0x89) can never be reported. Raise the maximum to
++	// 0xdd for this device before parsing.
++	if (fDescriptor.wVendorID == 0x8566
++		&& fDescriptor.wProductID == 0x0101
++		&& descriptorLength >= 56
++		&& fReportDescriptor[54] == 0x25
++		&& (fReportDescriptor[55] == 0x65
++			|| fReportDescriptor[55] == 0x6a)) {
++		fReportDescriptor[55] = 0xdd;
++	}
++
+ 	status_t result = fParser.ParseReportDescriptor(fReportDescriptor,
+ 		descriptorLength);
+ 	free(fReportDescriptor);

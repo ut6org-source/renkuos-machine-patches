@@ -1,0 +1,18 @@
+diff --git a/src/add-ons/kernel/busses/i2c/pch/pch_i2c_acpi.cpp b/src/add-ons/kernel/busses/i2c/pch/pch_i2c_acpi.cpp
+index cc86b706..7b59b8ec 100644
+--- a/src/add-ons/kernel/busses/i2c/pch/pch_i2c_acpi.cpp
++++ b/src/add-ons/kernel/busses/i2c/pch/pch_i2c_acpi.cpp
+@@ -37,6 +37,13 @@ struct {
+ 	{"80865AAC", PCH_ATOM},
+ 	{"80860F41", PCH_ATOM},
+ 	{"808662C1", PCH_ATOM},
++	{"808622C1", PCH_ATOM},
++	{"808622C2", PCH_ATOM},
++	{"808622C3", PCH_ATOM},
++	{"808622C4", PCH_ATOM},
++	{"808622C5", PCH_ATOM},
++	{"808622C6", PCH_ATOM},
++	{"808622C7", PCH_ATOM},
+ 	{"AMD0010", PCH_ATOM},
+ 	{"AMDI0010", PCH_ATOM},
+ 	{"AMDI0510", PCH_ATOM},
