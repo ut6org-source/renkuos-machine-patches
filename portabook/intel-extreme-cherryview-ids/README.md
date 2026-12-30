@@ -57,3 +57,11 @@ vlv_configure_pipe_from_vbt で引き継いで 1280x768 表示。
 画面にデスクトップが正常表示されることを本人が目視確認。
 残件：モード変更時の PLL スタブ（TODO: CherryView）、
 power の CHV 分岐、backlight、描画加速の実効監査。
+
+## 追加: 輝度制御 (0002-intel_extreme-chv-backlight-pwm-init.patch)
+GOP が BLC PWM レジスタを一切プログラムしておらず (全て 0)、
+輝度フックが B_UNSUPPORTED を返していた。VBT の pwm_freq_hz
+(10000 Hz) から period=120 を計算し、フル duty で初期化して
+から有効化する。Screen 設定のスライダが使えるようになった。
+レジスタ読み戻しで 0.5/0.25/1.0 の往復を確認済み。
+再起動で輝度は 1.0 に戻る (永続性なし)。DPMS 復帰後の保持は未検証。

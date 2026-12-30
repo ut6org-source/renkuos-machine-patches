@@ -1,0 +1,134 @@
+diff --git a/headers/private/graphics/intel_extreme/intel_extreme.h b/headers/private/graphics/intel_extreme/intel_extreme.h
+index 8889346a..cfa91dba 100644
+--- a/headers/private/graphics/intel_extreme/intel_extreme.h
++++ b/headers/private/graphics/intel_extreme/intel_extreme.h
+@@ -432,6 +432,7 @@ struct intel_shared_info {
+ 	uint32			bits_per_pixel;
+ 	uint32			dpms_mode;
+ 	uint16			min_brightness;
++	uint16			panel_pwm_freq_hz;	// VBT backlight PWM frequency (0 if unknown)
+ 
+ 	area_id			registers_area;		// area of memory mapped registers
+ 	uint32			register_blocks[REGISTER_BLOCK_COUNT];
+@@ -1602,8 +1603,15 @@ struct intel_brightness_legacy {
+ #define MCH_BLC_PWM_CTL                 (0x1254 | REGS_NORTH_PIPE_AND_PORT)
+ 	// Linux VLV_BLC_PWM_CTL (one register per pipe) or BLC_PWM_CTL (a single register that can be
+ 	// programmed for use on either pipe)
++#define VLV_BLC_PWM_CTL2				(0x1250 | REGS_NORTH_PIPE_AND_PORT)
++	// Linux VLV_BLC_PWM_CTL2 (one register per pipe): PWM enable and polarity
++#define BLM_PWM_ENABLE					(1 << 31)
++#define BLM_POLARITY_I965				(1 << 28)
+ #define BLM_LEGACY_MODE					(1 << 16)
+ 
++#define CBR1_VLV						(0x0400 | REGS_NORTH_PLANE_CONTROL)
++#define CBR_PWM_CLOCK_MUX_SELECT		(1 << 30)
++
+ // ring buffer commands
+ 
+ #define COMMAND_NOOP					0x00
+diff --git a/src/add-ons/accelerants/intel_extreme/mode.cpp b/src/add-ons/accelerants/intel_extreme/mode.cpp
+index df57ddac..e3511a55 100644
+--- a/src/add-ons/accelerants/intel_extreme/mode.cpp
++++ b/src/add-ons/accelerants/intel_extreme/mode.cpp
+@@ -1073,6 +1073,58 @@ intel_get_backlight_register(bool period)
+ }
+ 
+ 
++//! Program the ValleyView/CherryView backlight PWM if the firmware left it off.
++/*! On machines whose firmware drives the panel through the GOP (typical for
++	CherryView tablets), the display backlight PWM is never programmed: the
++	period reads 0 and the PWM is disabled, so the panel stays at whatever
++	brightness the panel defaults to and brightness control reports
++	B_UNSUPPORTED. When the VBT says the panel backlight is controlled by the
++	display PWM, program the period from the VBT backlight frequency and
++	enable the PWM. The CherryView PWM input clock is the 19.2 MHz S0IX
++	clock, divided by 16, or by 128 when the CBR clock mux selects the raw
++	clock (also 19.2 MHz on CherryView). Start at full duty: the panel is
++	currently lit, so keep it that way.
++*/
++static void
++vlv_ensure_backlight_pwm()
++{
++	if (!gInfo->shared_info->device_type.InGroup(INTEL_GROUP_CHV))
++		return;
++
++	if ((read32(MCH_BLC_PWM_CTL) >> 16) != 0)
++		return;
++		// already programmed, by the firmware or by a previous call
++
++	uint32 frequency = gInfo->shared_info->panel_pwm_freq_hz;
++	if (frequency == 0)
++		frequency = 200;
++
++	uint32 divider = 16;
++	if ((read32(CBR1_VLV) & CBR_PWM_CLOCK_MUX_SELECT) != 0)
++		divider = 128;
++
++	uint32 period = (19200000 + frequency * divider / 2) / (frequency * divider);
++	if (period == 0 || period > 0xffff)
++		return;
++
++	uint32 ctl2 = read32(VLV_BLC_PWM_CTL2);
++	if ((ctl2 & BLM_PWM_ENABLE) != 0)
++		write32(VLV_BLC_PWM_CTL2, ctl2 & ~BLM_PWM_ENABLE);
++
++	write32(MCH_BLC_PWM_CTL, (period << 16) | period);
++
++	ctl2 &= BLM_POLARITY_I965;
++	write32(VLV_BLC_PWM_CTL2, ctl2);
++	read32(VLV_BLC_PWM_CTL2);
++		// posting read
++	write32(VLV_BLC_PWM_CTL2, ctl2 | BLM_PWM_ENABLE);
++
++	TRACE("%s: programmed backlight PWM: period %" B_PRIu32 " for %" B_PRIu32
++		" Hz (CTL=%08" B_PRIx32 ", CTL2=%08" B_PRIx32 ")\n", __func__, period,
++		frequency, read32(MCH_BLC_PWM_CTL), read32(VLV_BLC_PWM_CTL2));
++}
++
++
+ static const bigtime_t kMonitorCommandInterval = 50000;
+ 	// DDC/CI: what a monitor needs between two commands
+ static const bigtime_t kMonitorBrightnessLifetime = 2000000;
+@@ -1236,6 +1288,8 @@ intel_set_brightness(float brightness)
+ 			return set_monitor_brightness(brightness);
+ 	}
+ 
++	vlv_ensure_backlight_pwm();
++
+ 	intel_lpt_ensure_pch_override();
+ 
+ 	// The "duty cycle" is a proportion of the period (0 = backlight off,
+@@ -1326,6 +1380,8 @@ intel_get_brightness(float* brightness)
+ 		}
+ 	}
+ 
++	vlv_ensure_backlight_pwm();
++
+ 	intel_lpt_ensure_pch_override();
+ 
+ 	uint32_t duty;
+diff --git a/src/add-ons/kernel/drivers/graphics/intel_extreme/bios.cpp b/src/add-ons/kernel/drivers/graphics/intel_extreme/bios.cpp
+index 249cc92a..164cf5c4 100644
+--- a/src/add-ons/kernel/drivers/graphics/intel_extreme/bios.cpp
++++ b/src/add-ons/kernel/drivers/graphics/intel_extreme/bios.cpp
+@@ -670,6 +670,8 @@ parse_vbt_from_bios(struct intel_shared_info* info)
+ 
+ 				const struct bdb_lfp_backlight_data_entry* entry = &backlightData->data[panelType];
+ 
++				info->panel_pwm_freq_hz = entry->pwm_freq_hz;
++
+ 				if (entry->type == BDB_BACKLIGHT_TYPE_PWM) {
+ 					uint16 minLevel;
+ 					if (bdb->version < 234) {
+diff --git a/src/add-ons/kernel/drivers/graphics/intel_extreme/intel_extreme.cpp b/src/add-ons/kernel/drivers/graphics/intel_extreme/intel_extreme.cpp
+index c84b1348..bca8a2a2 100644
+--- a/src/add-ons/kernel/drivers/graphics/intel_extreme/intel_extreme.cpp
++++ b/src/add-ons/kernel/drivers/graphics/intel_extreme/intel_extreme.cpp
+@@ -805,6 +805,7 @@ intel_extreme_init(intel_info &info)
+ 	info.shared_info->frame_buffer = 0;
+ 	info.shared_info->dpms_mode = B_DPMS_ON;
+ 	info.shared_info->min_brightness = 2;
++	info.shared_info->panel_pwm_freq_hz = 0;
+ 	info.shared_info->internal_crt_support = true;
+ 	info.shared_info->pch_info = info.pch_info;
+ 	info.shared_info->device_type = info.device_type;
