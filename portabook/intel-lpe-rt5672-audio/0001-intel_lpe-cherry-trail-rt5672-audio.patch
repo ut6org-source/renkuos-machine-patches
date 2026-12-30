@@ -1,0 +1,665 @@
+diff --git a/src/add-ons/kernel/drivers/audio/intel_lpe/intel_lpe.cpp b/src/add-ons/kernel/drivers/audio/intel_lpe/intel_lpe.cpp
+index cae839da..d841c469 100644
+--- a/src/add-ons/kernel/drivers/audio/intel_lpe/intel_lpe.cpp
++++ b/src/add-ons/kernel/drivers/audio/intel_lpe/intel_lpe.cpp
+@@ -5,7 +5,8 @@
+  */
+ 
+ 
+-//!	Audio for Intel Bay Trail tablets with an RT5640 codec.
++//!	Audio for Intel Bay Trail tablets with an RT5640 codec, and for
++//	Cherry Trail tablets with an RT5672 codec (SSP2, sof-cht.ri).
+ // On Bay Trail the audio does not go through HD Audio: the low power engine
+ // (LPE, ACPI 80860F28), a DSP with its own SSP (I2S) ports and DMA, feeds a
+ // codec on I2C. This driver attaches to that codec (Realtek RT5640, ACPI
+@@ -71,6 +72,50 @@
+ 
+ #define RT5640_VENDOR_REALTEK		0x10ec
+ 
++// RT5672 registers (Realtek ALC5670 family register map); the transfers
++// are the same 8 bit register / 16 bit big endian ones as the RT5640, so
++// the rt5640_read/write/update helpers below do the I2C work for both.
++#define RT5672_RESET				0x00
++#define RT5672_HP_VOL				0x02
++#define RT5672_DAC1_DIG_VOL			0x19
++#define RT5672_AD_DA_MIXER			0x29
++#define RT5672_STO_DAC_MIXER		0x2a
++#define RT5672_PDM_OUT_CTRL			0x31
++#define RT5672_HPO_MIXER			0x45
++#define RT5672_PWR_DIG1				0x61
++#define RT5672_PWR_DIG2				0x62
++#define RT5672_PWR_ANLG1			0x63
++#define RT5672_PWR_ANLG2			0x64
++#define RT5672_PWR_VOL				0x66
++#define RT5672_I2S1_SDP				0x70
++#define RT5672_ADDA_CLK1			0x73
++#define RT5672_GLB_CLK				0x80
++#define RT5672_PLL_CTRL1			0x81
++#define RT5672_PLL_CTRL2			0x82
++#define RT5672_ASRC_8				0x8a
++#define RT5672_DEPOP_M1				0x8e
++#define RT5672_DEPOP_M2				0x8f
++#define RT5672_DEPOP_M3				0x90
++#define RT5672_CHARGE_PUMP			0x91
++#define RT5672_GPIO_CTRL1			0xc0
++#define RT5672_GPIO_CTRL2			0xc1
++#define RT5672_GPIO_CTRL3			0xc2
++#define RT5672_DIG_MISC				0xfa
++#define RT5672_GEN_CTRL2			0xfb
++#define RT5672_GEN_CTRL3			0xfc
++#define RT5672_VENDOR_ID			0xfd
++#define RT5672_VENDOR_ID2			0xff
++
++#define RT5672_DEVICE_ID			0x6271
++
++// RT5672 MX-63 bits used by the RT5672 section
++#define RT5672_POWER_FV1			(1 << 14)
++#define RT5672_POWER_HP_L			(1 << 7)
++#define RT5672_POWER_HP_R			(1 << 6)
++#define RT5672_POWER_HP_AMP			(1 << 5)
++#define RT5672_POWER_VREF2			(1 << 4)
++#define RT5672_POWER_FV2			(1 << 3)
++
+ // MX-BF: status of the selected jack detect source
+ #define RT5640_STATUS_JD			(1 << 4)
+ 
+@@ -128,6 +173,13 @@ struct intel_lpe_driver {
+ 	lpe_dsp					dsp;
+ 	bool					dspInitialized;
+ 
++	// Cherry Trail (RT5672/RT5670 codec): the DSP gets the sof-cht.ri
++	// firmware and the codec is an RT5672, driven by the RT5672 section
++	// below instead of the RT5640 one.
++	bool					chtMode;
++	const char*				firmwareName;
++	bool					codecPresent;
++
+ 	// DSP_BOOTING until start_dsp() is done; dspBooted is notified then.
+ 	int32					dspState;
+ 	ConditionVariable		dspBooted;
+@@ -302,6 +354,7 @@ static void start_dsp(intel_lpe_driver* driver);
+ static void update_output(intel_lpe_driver* driver);
+ static void select_microphone(intel_lpe_driver* driver);
+ static bool detect_headset(intel_lpe_driver* driver);
++static void rt5672_update_output(intel_lpe_driver* driver);
+ 
+ 
+ static status_t
+@@ -318,6 +371,22 @@ jack_poll_thread(void* data)
+ 			MutexLocker dspLocker(driver->dspLock);
+ 			lpe_dsp_poll_messages(&driver->dsp);
+ 		}
++		if (driver->chtMode) {
++			// the RT5672 has no jack polling yet; only the idle power
++			// down of the outputs, as below for the RT5640
++			bool idle = atomic_get(&driver->silentBuffers)
++				>= IDLE_BUFFERS(driver);
++			if (idle != driver->outputIdle) {
++				MutexLocker outputLocker(driver->outputLock);
++				driver->outputIdle = idle;
++				update_output(driver);
++				TRACE_ALWAYS("output %s\n", idle
++					? "idle, amplifiers off" : "in use, amplifiers on");
++			}
++			acquire_sem_etc(driver->idleSem, 1, B_RELATIVE_TIMEOUT,
++				JACK_POLL_INTERVAL);
++			continue;
++		}
+ 
+ 		uint16 status, gen2;
+ 		if (rt5640_read(driver, RT5640_INT_IRQ_ST, &status) == B_OK
+@@ -371,8 +440,11 @@ jack_poll_thread(void* data)
+ 	as well.
+ */
+ static status_t
+-read_firmware(uint8** _data, size_t* _size)
++read_firmware(intel_lpe_driver* driver, uint8** _data, size_t* _size)
+ {
++	const char* firmwareName = driver->firmwareName != NULL
++		? driver->firmwareName : FIRMWARE_NAME;
++
+ 	static const directory_which kDirectories[] = {
+ 		B_SYSTEM_NONPACKAGED_DATA_DIRECTORY,
+ 		B_SYSTEM_DATA_DIRECTORY,
+@@ -387,7 +459,7 @@ read_firmware(uint8** _data, size_t* _size)
+ 			continue;
+ 		}
+ 		snprintf(path, sizeof(path), "%s/firmware/intel/sof/%s", base,
+-			FIRMWARE_NAME);
++			firmwareName);
+ 		fd = open(path, O_RDONLY);
+ 	}
+ 	if (fd < 0)
+@@ -436,18 +508,22 @@ boot_dsp(intel_lpe_driver* driver)
+ 	size_t size = 0;
+ 	status_t status;
+ 	bigtime_t timeout = system_time() + FIRMWARE_WAIT;
+-	while ((status = read_firmware(&image, &size)) == B_ENTRY_NOT_FOUND
++	while ((status = read_firmware(driver, &image, &size))
++			== B_ENTRY_NOT_FOUND
+ 		&& system_time() < timeout && !driver->stopPolling) {
+ 		snooze(1000000);
+ 	}
+ 	if (status != B_OK) {
+-		TRACE_ALWAYS("no SOF firmware (%s): %s\n", FIRMWARE_NAME,
+-			strerror(status));
++		TRACE_ALWAYS("no SOF firmware (%s): %s\n",
++			driver->firmwareName != NULL ? driver->firmwareName
++				: FIRMWARE_NAME, strerror(status));
+ 		return status;
+ 	}
+ 
+ 	MutexLocker dspLocker(driver->dspLock);
+ 	status = lpe_dsp_init(&driver->dsp);
++	// Cherry Trail wires the codec to SSP2, Bay Trail-CR to SSP0
++	driver->dsp.daiIndex = driver->chtMode ? 2 : 0;
+ 	driver->dsp.positionHook = position_reported;
+ 	driver->dsp.hookCookie = driver;
+ 	// a rate chosen before the boot
+@@ -765,6 +841,11 @@ speaker_power(intel_lpe_driver* driver, bool on)
+ static void
+ update_output(intel_lpe_driver* driver)
+ {
++	if (driver->chtMode) {
++		rt5672_update_output(driver);
++		return;
++	}
++
+ 	bool active = driver->outputActive && !driver->outputIdle;
+ 	bool speaker = active && !driver->headphonesPlugged;
+ 	bool headphones = active && driver->headphonesPlugged;
+@@ -881,6 +962,11 @@ select_microphone(intel_lpe_driver* driver)
+ static void
+ microphone_on(intel_lpe_driver* driver)
+ {
++	// the RT5672 microphone path is not implemented; the capture stream
++	// still runs, the codec ADC side stays at its defaults
++	if (driver->chtMode)
++		return;
++
+ 	MutexLocker outputLocker(driver->outputLock);
+ 	microphone_bias(driver, true);
+ 	rt5640_update(driver, RT5640_IN1_IN2, RT5640_BOOST_IN3_MASK,
+@@ -901,6 +987,9 @@ microphone_on(intel_lpe_driver* driver)
+ static void
+ microphone_off(intel_lpe_driver* driver)
+ {
++	if (driver->chtMode)
++		return;
++
+ 	MutexLocker outputLocker(driver->outputLock);
+ 	driver->microphoneActive = false;
+ 	rt5640_write(driver, RT5640_ADC_VOLUME, RT5640_ADC_MUTED);
+@@ -995,6 +1084,17 @@ detect_headset(intel_lpe_driver* driver)
+ static void
+ apply_playback_volume(intel_lpe_driver* driver)
+ {
++	if (driver->chtMode) {
++		// the RT5672 DAC1 digital volume is the same register and
++		// scale (0xaf is 0 dB); its mute is the stereo DAC mixer's
++		// DAC1 input mute
++		rt5640_write(driver, RT5672_DAC1_DIG_VOL,
++			(driver->dacVolume[0] << 8) | driver->dacVolume[1]);
++		rt5640_update(driver, RT5672_STO_DAC_MIXER, 0x4040,
++			driver->dacMuted ? 0x4040 : 0x0000);
++		return;
++	}
++
+ 	rt5640_write(driver, RT5640_DAC1_VOLUME,
+ 		(driver->dacVolume[0] << 8) | driver->dacVolume[1]);
+ 	rt5640_update(driver, RT5640_STEREO_DAC_MIXER, RT5640_MUTE_DAC1,
+@@ -1064,6 +1164,263 @@ setup_speaker_playback(intel_lpe_driver* driver)
+ }
+ 
+ 
++//	#pragma mark - RT5672
++
++
++/*!	Brings the RT5672 up far enough to answer on I2C: _PS0 switches the
++	master clock on, then the device id check, the reset sequence and
++	the private register init, in the order of the Realtek (rt5670)
++	probe, whose register facts this follows.
++*/
++static status_t
++rt5672_probe(intel_lpe_driver* driver)
++{
++	rt5640_power_on(driver);
++
++	uint16 device;
++	status_t status = rt5640_read(driver, RT5672_VENDOR_ID2, &device);
++	if (status != B_OK) {
++		TRACE_ALWAYS("RT5672 does not answer: %s\n", strerror(status));
++		return status;
++	}
++	if (device != RT5672_DEVICE_ID) {
++		TRACE_ALWAYS("unexpected codec device id %#04x\n", device);
++		return B_DEVICE_NOT_FOUND;
++	}
++	TRACE_ALWAYS("RT5672 codec, device id %#04x\n", device);
++
++	// a write to MX-00 resets the codec; the analog reference is
++	// switched on first and the codec settles for 100 ms, as in the
++	// Realtek probe sequence
++	rt5640_write(driver, RT5672_RESET, 0);
++	rt5640_update(driver, RT5672_PWR_ANLG1,
++		RT5672_POWER_HP_L | RT5672_POWER_HP_R | RT5672_POWER_VREF2,
++		RT5672_POWER_VREF2);
++	snooze(100000);
++	rt5640_write(driver, RT5672_RESET, 0);
++
++	uint16 vendor = 0;
++	rt5640_read(driver, RT5672_VENDOR_ID, &vendor);
++	rt5640_write(driver, RT5672_GPIO_CTRL3, vendor >= 4 ? 0x0980 : 0x0d00);
++
++	// private registers (index MX-6A, data MX-6C) of the probe init
++	// list; PR-38 also stabilises the PLL
++	rt5640_write_private(driver, 0x14, 0x9a8a);
++	rt5640_write_private(driver, 0x38, 0x1fe1);
++	rt5640_write_private(driver, 0x3d, 0x3640);
++	rt5640_write(driver, RT5672_ASRC_8, 0x0123);
++
++	driver->codecPresent = true;
++	return B_OK;
++}
++
++
++/*!	Programs PLL1 for a 24.576 MHz system clock from the 19.2 MHz
++	master clock and selects it as the codec system clock. The divider
++	codes are the rl6231 preset for this pair of frequencies:
++	fout = fin * (N + 2) / ((M + 2) * (K + 2)) = 19.2 MHz * 32 / 25.
++*/
++static void
++rt5672_clock_on(intel_lpe_driver* driver)
++{
++	// power the PLL (MX-64 bit 9)
++	rt5640_update(driver, RT5672_PWR_ANLG2, 1 << 9, 1 << 9);
++	rt5640_write(driver, RT5672_PLL_CTRL1, (30 << 7) | 3);
++	rt5640_write(driver, RT5672_PLL_CTRL2, 3 << 12);
++	snooze(1000);
++	// system clock from PLL1, the PLL input is the master clock
++	rt5640_update(driver, RT5672_GLB_CLK, 0xf000, 0x4000);
++	snooze(1000);
++}
++
++
++/*!	Programs the codec for playback: clocks and the I2S1 interface,
++	the digital path power, and the routes to the headphone and speaker
++	outputs. The amplifiers themselves are switched by
++	rt5672_update_output(). Called with outputLock held.
++*/
++static status_t
++setup_rt5672_playback(intel_lpe_driver* driver)
++{
++	if (!driver->codecPresent) {
++		status_t status = rt5672_probe(driver);
++		if (status != B_OK)
++			return status;
++	}
++
++	rt5672_clock_on(driver);
++
++	// the analog bias, as the Realtek driver sets it when the codec
++	// leaves standby: references and biases on, the LDO output select
++	// and the digital misc enable
++	rt5640_update(driver, RT5672_PWR_ANLG1, 0xe818, 0xe818);
++	rt5640_update(driver, RT5672_PWR_ANLG1, 0x0007, 0x0005);
++	rt5640_update(driver, RT5672_DIG_MISC, 0x0001, 0x0001);
++
++	// I2S1: consumer (the SSP is the clock master), I2S format, 24 bit
++	// data. The SSP sends 24 valid bits in 25 bit slots (bit clock 50
++	// times the rate), so the interface is told the 50 fs data mode;
++	// its clock divider takes the 24.576 MHz system clock down by 2
++	// (512 * 48 kHz) and the bit clock grouping is 64 fs, as for a
++	// 24 bit stereo stream in 32 bit containers.
++	rt5640_write(driver, RT5672_I2S1_SDP, 0x8008);
++	rt5640_update(driver, RT5672_ADDA_CLK1, 0xf000, 0x9000);
++	rt5640_update(driver, RT5672_GEN_CTRL3, 1 << 11, 1 << 11);
++
++	// power the digital playback path: I2S1, the DAC1 pair and the
++	// stereo DAC filter
++	rt5640_update(driver, RT5672_PWR_DIG1, 0x9800, 0x9800);
++	rt5640_update(driver, RT5672_PWR_DIG2, 0x0800, 0x0800);
++
++	// the route: AIF1 (I2S1) -> DAC1 mixer -> stereo DAC mixer ->
++	// DAC L1/R1 -> headphone volume mixers -> headphone output mixer,
++	// and the stereo DAC mixer -> PDM1 -> the class D speaker output.
++	// The DAC1 muxes take IF1 and the DAC1 mixer inputs are open (the
++	// register defaults already say so; the writes keep it explicit).
++	rt5640_update(driver, RT5672_AD_DA_MIXER, 0x4f40, 0x0000);
++	// stereo DAC mixer takes DAC L1 and DAC R1
++	rt5640_update(driver, RT5672_STO_DAC_MIXER, 0x4040, 0x0000);
++	// headphone mixers: DAC L1/R1 into the volume mixers, the volume
++	// into the output mixer
++	rt5640_update(driver, RT5672_HPO_MIXER, 0x4005, 0x0000);
++	// PDM1 takes the stereo DAC mixer, unmuted
++	rt5640_update(driver, RT5672_PDM_OUT_CTRL, 0xf000, 0xa000);
++
++	apply_playback_volume(driver);
++
++	static const uint8 kRegisters[] = {
++		RT5672_PWR_DIG1, RT5672_PWR_DIG2, RT5672_PWR_ANLG1,
++		RT5672_PWR_ANLG2, RT5672_PWR_VOL, RT5672_I2S1_SDP,
++		RT5672_ADDA_CLK1, RT5672_GLB_CLK, RT5672_PLL_CTRL1,
++		RT5672_PLL_CTRL2, RT5672_AD_DA_MIXER, RT5672_STO_DAC_MIXER,
++		RT5672_PDM_OUT_CTRL, RT5672_HPO_MIXER, RT5672_GEN_CTRL3,
++		RT5672_GPIO_CTRL1, RT5672_GPIO_CTRL2
++	};
++	for (size_t i = 0; i < B_COUNT_OF(kRegisters); i++) {
++		uint16 value = 0;
++		rt5640_read(driver, kRegisters[i], &value);
++		TRACE_ALWAYS("RT5672 MX-%02X = %04x\n", kRegisters[i], value);
++	}
++	return B_OK;
++}
++
++
++/*!	The headphone amplifier on sequence: charge pump in high voltage
++	mode and the depop steps, in the order the Realtek driver performs
++	them when the headphone path powers up. Called with outputLock
++	held.
++*/
++static void
++rt5672_headphone_on(intel_lpe_driver* driver)
++{
++	rt5640_update(driver, RT5672_CHARGE_PUMP, 0x0300, 0x0200);
++	rt5640_update(driver, RT5672_GEN_CTRL2, 0x0400, 0x0400);
++	rt5640_update(driver, RT5672_PWR_ANLG1,
++		RT5672_POWER_FV1 | RT5672_POWER_HP_AMP | RT5672_POWER_FV2,
++		RT5672_POWER_FV1 | RT5672_POWER_HP_AMP | RT5672_POWER_FV2);
++	rt5640_write(driver, RT5672_DEPOP_M2, 0x3100);
++	rt5640_write(driver, RT5672_DEPOP_M1, 0x8009);
++	rt5640_write_private(driver, 0x77, 0x9f00);
++	rt5640_write(driver, RT5672_DEPOP_M1, 0x8019);
++
++	// the headphone volume block and the left/right amplifiers
++	rt5640_update(driver, RT5672_PWR_VOL, 0x0c00, 0x0c00);
++	rt5640_update(driver, RT5672_PWR_ANLG1,
++		RT5672_POWER_HP_L | RT5672_POWER_HP_R,
++		RT5672_POWER_HP_L | RT5672_POWER_HP_R);
++
++	// the unmute sequence of the amplifier
++	rt5640_write_private(driver, 0x37, 0xb400);
++	rt5640_write(driver, RT5672_DEPOP_M3, 0x0772);
++	rt5640_write(driver, RT5672_DEPOP_M1, 0x805d);
++	rt5640_write(driver, RT5672_DEPOP_M1, 0x831d);
++	rt5640_update(driver, RT5672_GEN_CTRL2, 0x0300, 0x0300);
++	rt5640_write(driver, RT5672_HP_VOL, 0x0c0c);
++	rt5640_write(driver, RT5672_DEPOP_M1, 0x8019);
++	driver->headphoneAmpOn = true;
++}
++
++
++static void
++rt5672_headphone_off(intel_lpe_driver* driver)
++{
++	rt5640_write_private(driver, 0x37, 0xb400);
++	rt5640_write(driver, RT5672_DEPOP_M3, 0x0772);
++	rt5640_write(driver, RT5672_DEPOP_M1, 0x803d);
++	rt5640_write(driver, RT5672_DEPOP_M1, 0x831d);
++	rt5640_update(driver, RT5672_HP_VOL, 0x8080, 0x8080);
++	rt5640_update(driver, RT5672_GEN_CTRL2, 0x0300, 0x0000);
++	rt5640_write(driver, RT5672_DEPOP_M1, 0x8019);
++	rt5640_write(driver, RT5672_DEPOP_M3, 0x0707);
++	rt5640_write_private(driver, 0x37, 0xfc00);
++	rt5640_write(driver, RT5672_DEPOP_M1, 0x0004);
++	rt5640_update(driver, RT5672_PWR_ANLG1,
++		RT5672_POWER_HP_L | RT5672_POWER_HP_R | RT5672_POWER_HP_AMP, 0);
++	rt5640_update(driver, RT5672_PWR_VOL, 0x0c00, 0x0000);
++	driver->headphoneAmpOn = false;
++}
++
++
++/*!	The built-in speaker hangs on the class D output (PDM1); its
++	amplifier enable is the codec GPIO1 output going high, which is how
++	the Realtek driver drives the "Ext Spk" switch on boards where
++	GPIO1 is not the jack detect interrupt.
++*/
++static void
++rt5672_speaker_on(intel_lpe_driver* driver)
++{
++	// PDM1 and the class D amplifier power
++	rt5640_update(driver, RT5672_PWR_DIG2, 0x0080, 0x0080);
++	rt5640_update(driver, RT5672_PWR_DIG1, 0x0001, 0x0001);
++	// GPIO1: pin function GPIO (MX-C0 bit 15 off), output, high
++	rt5640_update(driver, RT5672_GPIO_CTRL1, 0x8000, 0x0000);
++	rt5640_update(driver, RT5672_GPIO_CTRL2, 0x0006, 0x0006);
++	driver->speakerPowered = true;
++}
++
++
++static void
++rt5672_speaker_off(intel_lpe_driver* driver)
++{
++	rt5640_update(driver, RT5672_GPIO_CTRL2, 0x0002, 0x0000);
++	rt5640_update(driver, RT5672_PWR_DIG1, 0x0001, 0x0000);
++	rt5640_update(driver, RT5672_PWR_DIG2, 0x0080, 0x0000);
++	driver->speakerPowered = false;
++}
++
++
++/*!	No jack detection on this codec yet: while sound plays, both the
++	headphone and the speaker path are powered, and the idle logic of
++	the poll thread switches them off after seconds of silence.
++	Called with outputLock held.
++*/
++static void
++rt5672_update_output(intel_lpe_driver* driver)
++{
++	bool active = driver->outputActive && !driver->outputIdle;
++	if (active) {
++		if (!driver->headphoneAmpOn)
++			rt5672_headphone_on(driver);
++		if (!driver->speakerPowered)
++			rt5672_speaker_on(driver);
++		uint16 pdm, analog1, volume, gpio2;
++		if (rt5640_read(driver, RT5672_PDM_OUT_CTRL, &pdm) == B_OK
++			&& rt5640_read(driver, RT5672_PWR_ANLG1, &analog1) == B_OK
++			&& rt5640_read(driver, RT5672_PWR_VOL, &volume) == B_OK
++			&& rt5640_read(driver, RT5672_GPIO_CTRL2, &gpio2) == B_OK) {
++			TRACE_ALWAYS("RT5672 outputs on: MX-31 = %04x, MX-63 = "
++				"%04x, MX-66 = %04x, MX-C1 = %04x\n", pdm, analog1,
++				volume, gpio2);
++		}
++	} else {
++		if (driver->headphoneAmpOn)
++			rt5672_headphone_off(driver);
++		if (driver->speakerPowered)
++			rt5672_speaker_off(driver);
++	}
++}
++
++
+ //	#pragma mark - playback
+ 
+ 
+@@ -1187,11 +1544,18 @@ playback_start(intel_lpe_driver* driver)
+ 	status_t status;
+ 	{
+ 		MutexLocker outputLocker(driver->outputLock);
+-		status = setup_speaker_playback(driver);
+-		// the setup leaves the headphone amplifier off and powers the
+-		// speaker path
+-		driver->headphoneAmpOn = false;
+-		driver->speakerPowered = true;
++		if (driver->chtMode) {
++			status = setup_rt5672_playback(driver);
++			// both outputs stay off until update_output() below
++			driver->headphoneAmpOn = false;
++			driver->speakerPowered = false;
++		} else {
++			status = setup_speaker_playback(driver);
++			// the setup leaves the headphone amplifier off and powers
++			// the speaker path
++			driver->headphoneAmpOn = false;
++			driver->speakerPowered = true;
++		}
+ 		driver->outputIdle = false;
+ 		atomic_set(&driver->silentBuffers, 0);
+ 	}
+@@ -1322,7 +1686,8 @@ get_description(intel_lpe_driver* driver, multi_description* data)
+ 	data->interface_version = B_CURRENT_INTERFACE_VERSION;
+ 	data->interface_minimum = B_CURRENT_INTERFACE_VERSION;
+ 
+-	strlcpy(data->friendly_name, "Intel LPE audio (RT5640)",
++	strlcpy(data->friendly_name, driver->chtMode
++			? "Intel LPE audio (RT5672)" : "Intel LPE audio (RT5640)",
+ 		sizeof(data->friendly_name));
+ 	strlcpy(data->vendor_info, "Renku", sizeof(data->vendor_info));
+ 
+@@ -1335,7 +1700,9 @@ get_description(intel_lpe_driver* driver, multi_description* data)
+ 	if (data->request_channel_count >= (int32)B_COUNT_OF(sChannels))
+ 		memcpy(data->channels, sChannels, sizeof(sChannels));
+ 
+-	data->output_rates = B_SR_32000 | B_SR_48000 | B_SR_96000;
++	// the RT5672 clocking is programmed for 48 kHz only
++	data->output_rates = driver->chtMode ? B_SR_48000
++		: (B_SR_32000 | B_SR_48000 | B_SR_96000);
+ 	data->input_rates = data->output_rates;
+ 	data->max_cvsr_rate = 0;
+ 	data->min_cvsr_rate = 0;
+@@ -1392,6 +1759,8 @@ set_global_format(intel_lpe_driver* driver, multi_format_info* data)
+ 	}
+ 	if (rate == 0)
+ 		return B_BAD_VALUE;
++	if (driver->chtMode && rate != 48000)
++		return B_BAD_VALUE;
+ 
+ 	MutexLocker locker(driver->lock);
+ 	if (rate != driver->rate) {
+@@ -1861,7 +2230,8 @@ intel_lpe_supports_device(device_node* parent)
+ 	const char* hid;
+ 	if (sDeviceManager->get_attr_string(parent, ACPI_DEVICE_HID_ITEM, &hid,
+ 			false) != B_OK
+-		|| strcmp(hid, "10EC5640") != 0) {
++		|| (strcmp(hid, "10EC5640") != 0 && strcmp(hid, "10EC5672") != 0
++			&& strcmp(hid, "10EC5670") != 0)) {
+ 		return 0.0;
+ 	}
+ 
+@@ -1907,6 +2277,15 @@ intel_lpe_init_driver(device_node* node, void** _driverCookie)
+ 	driver->dspBooted.Init(driver, "intel_lpe dsp boot");
+ 
+ 	device_node* parent = sDeviceManager->get_parent_node(node);
++	const char* codecHid = NULL;
++	if (sDeviceManager->get_attr_string(parent, ACPI_DEVICE_HID_ITEM,
++			&codecHid, false) == B_OK && codecHid != NULL
++		&& (strcmp(codecHid, "10EC5672") == 0
++			|| strcmp(codecHid, "10EC5670") == 0)) {
++		driver->chtMode = true;
++		driver->firmwareName = "sof-cht.ri";
++		TRACE_ALWAYS("Cherry Trail codec %s: sof-cht.ri\n", codecHid);
++	}
+ 	uint64 handle = 0;
+ 	if (sDeviceManager->get_attr_uint64(parent, ACPI_DEVICE_HANDLE_ITEM,
+ 			&handle, false) == B_OK) {
+@@ -1916,8 +2295,18 @@ intel_lpe_init_driver(device_node* node, void** _driverCookie)
+ 		(driver_module_info**)&driver->i2c, (void**)&driver->i2cCookie);
+ 	sDeviceManager->put_node(parent);
+ 
+-	if (status == B_OK)
++	if (status == B_OK && !driver->chtMode)
+ 		status = rt5640_probe(driver);
++	if (status == B_OK && driver->chtMode) {
++		// a codec that does not answer yet must not cost the DSP boot
++		// and the device node: the probe is retried when playback
++		// starts
++		status_t probeStatus = rt5672_probe(driver);
++		if (probeStatus != B_OK) {
++			TRACE_ALWAYS("RT5672 probe failed for now: %s\n",
++				strerror(probeStatus));
++		}
++	}
+ 	if (status == B_OK)
+ 		status = create_ring(driver, LPE_PLAYBACK);
+ 	if (status == B_OK)
+diff --git a/src/add-ons/kernel/drivers/audio/intel_lpe/sof_dsp.cpp b/src/add-ons/kernel/drivers/audio/intel_lpe/sof_dsp.cpp
+index 738a63eb..461917f5 100644
+--- a/src/add-ons/kernel/drivers/audio/intel_lpe/sof_dsp.cpp
++++ b/src/add-ons/kernel/drivers/audio/intel_lpe/sof_dsp.cpp
+@@ -206,11 +206,18 @@ lpe_dsp_init(lpe_dsp* dsp)
+ 
+ 	char path[255];
+ 	acpi_handle handle;
+-	status_t status = acpi->get_device("80860F28", 0, path, sizeof(path));
++	// Cherry Trail names the DSP 808622A8, Bay Trail 80860F28; the BAR
++	// layout, the SHIM registers and the boot sequence are the same.
++	const char* dspHid = "808622A8";
++	status_t status = acpi->get_device(dspHid, 0, path, sizeof(path));
++	if (status != B_OK) {
++		dspHid = "80860F28";
++		status = acpi->get_device(dspHid, 0, path, sizeof(path));
++	}
+ 	if (status == B_OK)
+ 		status = acpi->get_handle(NULL, path, &handle);
+ 	if (status != B_OK) {
+-		TRACE_ALWAYS("no LPE audio DSP (80860F28) in ACPI\n");
++		TRACE_ALWAYS("no LPE audio DSP (808622A8/80860F28) in ACPI\n");
+ 		put_module(B_ACPI_MODULE_NAME);
+ 		return B_DEVICE_NOT_FOUND;
+ 	}
+@@ -237,12 +244,19 @@ lpe_dsp_init(lpe_dsp* dsp)
+ 		}
+ 	}
+ 
+-	// the power resource of the LPE (_PR0) switches it to D0
++	// the power resource of the LPE (_PR0) switches it to D0; Cherry
++	// Trail has no PLPE resource, there the device's own _PS0 does it
+ 	char method[300];
+ 	snprintf(method, sizeof(method), "%s.PLPE._ON", path);
+ 	status = acpi->evaluate_method(NULL, method, NULL, NULL);
+-	if (status != B_OK)
++	if (status != B_OK) {
+ 		TRACE_ALWAYS("%s failed: %s\n", method, strerror(status));
++		snprintf(method, sizeof(method), "%s._PS0", path);
++		status = acpi->evaluate_method(NULL, method, NULL, NULL);
++		if (status != B_OK)
++			TRACE_ALWAYS("%s failed: %s\n", method, strerror(status));
++	}
++	TRACE_ALWAYS("LPE power method done for DSP %s\n", dspHid);
+ 	put_module(B_ACPI_MODULE_NAME);
+ 	snooze(1000);
+ 
+@@ -779,16 +793,16 @@ init_header(sof_ipc_cmd_hdr* header, size_t size, uint32 command)
+ static status_t
+ configure_ssp(lpe_dsp* dsp)
+ {
+-	// SSP0 to the codec on Bay Trail-CR: I2S, the SSP provides the clocks,
+-	// 2 slots of 25 bits with 24 valid bits (BCLK 50 times the rate, 2.4 MHz
+-	// at 48 kHz, divided from the 19.2 MHz SSP clock), as in the SOF
+-	// topology for Bay Trail codecs
++	// The SSP to the codec (SSP0 on Bay Trail-CR, SSP2 on Cherry Trail):
++	// I2S, the SSP provides the clocks, 2 slots of 25 bits with 24 valid
++	// bits (BCLK 50 times the rate, 2.4 MHz at 48 kHz, divided from the
++	// 19.2 MHz SSP clock), as in the SOF topology for these codecs
+ 	sof_ipc_dai_config config;
+ 	memset(&config, 0, sizeof(config));
+ 	init_header(&config.hdr, sizeof(config),
+ 		SOF_IPC_GLB_DAI_MSG | SOF_IPC_DAI_CONFIG);
+ 	config.type = SOF_DAI_INTEL_SSP;
+-	config.dai_index = 0;
++	config.dai_index = dsp->daiIndex;
+ 	config.format = SOF_DAI_FMT_I2S | SOF_DAI_FMT_CONT | SOF_DAI_FMT_NB_NF
+ 		| SOF_DAI_FMT_CBC_CFC;
+ 	config.ssp.hdr_size = sizeof(config.ssp);
+@@ -866,7 +880,7 @@ create_pipeline(lpe_dsp* dsp, uint32 direction)
+ 	dai.config.periods_source = DAI_PERIODS;
+ 	dai.config.frame_fmt = SOF_IPC_FRAME_S24_4LE;
+ 	dai.direction = direction;
+-	dai.dai_index = 0;
++	dai.dai_index = dsp->daiIndex;
+ 	dai.type = SOF_DAI_INTEL_SSP;
+ 	status = send_message(dsp, &dai, sizeof(dai), NULL, 0);
+ 	if (status != B_OK)
+diff --git a/src/add-ons/kernel/drivers/audio/intel_lpe/sof_dsp.h b/src/add-ons/kernel/drivers/audio/intel_lpe/sof_dsp.h
+index db831dfe..19d433f5 100644
+--- a/src/add-ons/kernel/drivers/audio/intel_lpe/sof_dsp.h
++++ b/src/add-ons/kernel/drivers/audio/intel_lpe/sof_dsp.h
+@@ -316,6 +316,8 @@ struct lpe_dsp {
+ 
+ 	bool			pipelineCreated[LPE_STREAM_COUNT];
+ 	uint32			rate;		// of both streams and the SSP
++	uint32			daiIndex;	// SSP port of the codec: 0, or 2 on
++								// Cherry Trail
+ 	uint32			positionOffset[LPE_STREAM_COUNT];
+ 
+ 	// after the boot, the doorbells raise interrupts instead of being polled

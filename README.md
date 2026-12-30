@@ -60,6 +60,7 @@ PortaBook の ACPI ID 追加は、該当コントローラが無いマシンで�
 | KING JIM PortaBook XMC10 | [i2c-hid-kingjim-fixup](portabook/i2c-hid-kingjim-fixup/) ― HID 記述子の Logical Maximum 誤りを fixup（¥／ろ キー） | 実機検証済み（2026-12-30） |
 | KING JIM PortaBook XMC10 | [i2c-hid-pointer-repeat-fix](portabook/i2c-hid-pointer-repeat-fix/) ― ポインタの同一レポート繰り返しを抑制（カーソル暴走対策） | 実機検証済み（2026-12-30） |
 | KING JIM PortaBook XMC10 | [rtwn-sdio-8723bs-ids](portabook/rtwn-sdio-8723bs-ids/) ― RTL8723BS の SDIO デバイス ID 追加（内蔵 Wi-Fi） | 実機検証済み（2026-12-30） |
+| KING JIM PortaBook XMC10 | [intel-lpe-rt5672-audio](portabook/intel-lpe-rt5672-audio/) ― Cherry Trail SST の SOF ブート対応＋RT5672 コーデック（内蔵オーディオ） | 実機検証済み（2026-12-30、本体スピーカー再生を耳で確認） |
 
 ## 動作確認ビルド
 
