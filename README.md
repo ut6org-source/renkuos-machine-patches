@@ -65,6 +65,14 @@ PortaBook の ACPI ID 追加は、該当コントローラが無いマシンで�
 | `portabook/intel-extreme-pmic-backlight/` | Crystal Cove PMIC (INT33FD) 経由の輝度制御。ユーザー立会いで目視確認済み | 検証済み |
 | `portabook/cherryview-gpio-gmmr/` | Cherry Trail GPIO の GMMR リージョンハンドラ（INT33FF）。\_PTS が完走し電源断が効くようになった | 検証済み |
 
+## 補助ツール
+
+パッチではないが、関連する小さなアプリも置いておく。
+
+| ツール | 内容 |
+|---|---|
+| [tools/deskbar-brightness-applet](tools/deskbar-brightness-applet/) ― BrightnessApplet | Deskbar トレイ常駐の輝度調整アプレット。クリックでスライダ、ホイールで段階変更。`BScreen` の輝度 API を使う汎用アプリで、機種固有パッチではない（PortaBook では PMIC 輝度パッチ 0003 の経路に乗る）。ビルド済み・実機表示確認はこれから |
+
 ## 動作確認ビルド
 
 - RenkuOS nightly 2026-12-22 build（hrev60072+3596 系、R1/beta6+ ベース）

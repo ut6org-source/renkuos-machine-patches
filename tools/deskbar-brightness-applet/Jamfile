@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src apps brightnessapplet ;
+
+Application BrightnessApplet :
+	BrightnessApplet.cpp
+	BrightnessView.cpp
+	: be [ TargetLibsupc++ ]
+	: BrightnessApplet.rdef
+;
