@@ -53,11 +53,41 @@ RenkuOS ツリーのアプリとしてビルドします（cfy7 の `~/renku-bui
 ## 検証状態
 
 - 2027-01-01: cfy7 で x86_64 バイナリのビルド成功
-  （md5 `0359d45028c41de1747b19cb4b5b7661`）。
-- 実機（PortaBook）は電源オフのため、Deskbar への表示確認と
-  GetBrightness の読み戻し確認は未実施です。次回起動時に
-  インストールして確認します。なお Set 経路は実機の `bright_set`
-  ツールで実証済みの `BScreen` 呼び出しと同一です。
+  （初版 md5 `0359d45028c41de1747b19cb4b5b7661`）。
+- 2027-01-01: **VersaPro 実機で動作確認済み**。Deskbar に登録され、
+  アイコンのクリックでスライダのポップアップが表示され機能することを
+  ユーザーが目視確認（「機能した」）。GetBrightness も正常
+  （当時の現在値 約 0.059 を表示）。
+- トレース除去後の最終ビルド: md5 `588ad8d9f9f39e68eeac6ddae72e05d4`、
+  VersaPro に投入・再登録済み。
+- PortaBook へのインストール確認は次回起動時。なお Set 経路は実機の
+  `bright_set` ツールで実証済みの `BScreen` 呼び出しと同一です。
+
+## 既知のバグと修正（2027-01-01、VersaPro で診断）
+
+初版は VersaPro に入れると「アイコンをクリックしても何も反応しない」
+状態でした。切り分けの結果、ポップアップウィンドウは生成されており
+（Deskbar のウィンドウ一覧に正しいフレーム・Hidden=FALSE で実在）、
+クリックも GetBrightness 呼び出しまで届いていました。表示されなかった
+原因はウィンドウの feel です:
+
+- `B_FLOATING_APP_WINDOW_FEEL` のウィンドウは、所有アプリがアクティブ
+  な間しか画面に合成されません。Deskbar はトレイクリックでは通常の
+  アプリのようにアクティブにならないため、ウィンドウは存在しても
+  永遠に表示されませんでした。
+- 修正: feel を `B_FLOATING_ALL_WINDOW_FEEL` に変更（Deskbar 自身の
+  トレイポップアップ CalendarMenuWindow が使うのと同じパターン）。
+- 副次修正: 非アクティブ化で即終了する処理に、開いたクリック自体が
+  生む初回の spurious な非アクティブ化を1回だけ無視する抑制を追加
+  （CalendarMenuWindow の fSuppressFirstClose 相当）。
+- VersaPro (HD 515) では GetBrightness は B_OK（プローブで実測、
+  当時の現在値 0.0587）— 輝度未対応が原因ではありませんでした。
+
+修正版は VersaPro に投入・再登録済み。2027-01-01、ユーザーが
+クリックでポップアップが表示され機能することを目視確認
+（syslog トレースでも `popup shown at (1727, 1015), supported=1,
+value=0.059` を確認）。確認用に入れていた一時的な syslog トレース
+（TEMP-TRACE）は同日中に全て除去し、クリーンなビルドを再投入済み。
 - ソース: `src/BrightnessApplet.cpp`（ランチャ）、
   `src/BrightnessView.cpp/.h`（レプリカント本体＋ポップアップ）、
   `src/BrightnessApplet.rdef`、`Jamfile`。

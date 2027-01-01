@@ -41,9 +41,17 @@ public:
 	BrightnessPopupWindow(BPoint where, bool supported, float value)
 		:
 		BWindow(BRect(where, where + BPoint(189, 44)), "Brightness",
-			B_BORDERED_WINDOW_LOOK, B_FLOATING_APP_WINDOW_FEEL,
-			B_NOT_RESIZABLE | B_NOT_ZOOMABLE)
+			B_BORDERED_WINDOW_LOOK, B_FLOATING_ALL_WINDOW_FEEL,
+			B_NOT_RESIZABLE | B_NOT_ZOOMABLE),
+		fSuppressFirstClose(true)
 	{
+		// NOTE: the feel must be B_FLOATING_ALL_WINDOW_FEEL. A popup
+		// hosted by Deskbar with B_FLOATING_APP_WINDOW_FEEL is only
+		// composited while Deskbar is the active application, which
+		// effectively never happens for a tray click -- the window then
+		// exists (correct frame, not hidden) but is never displayed.
+		// Deskbar's own tray popup (CalendarMenuWindow) uses
+		// B_FLOATING_ALL_WINDOW_FEEL for the same reason.
 		BView* background = new BView(Bounds(), "background",
 			B_FOLLOW_ALL_SIDES, B_WILL_DRAW);
 		background->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
@@ -85,8 +93,16 @@ public:
 	virtual void WindowActivated(bool active)
 	{
 		BWindow::WindowActivated(active);
-		if (!active)
+		if (!active) {
+			// The click sequence that opened the popup produces a
+			// spurious first deactivation; ignore exactly one, like
+			// Deskbar's own CalendarMenuWindow does.
+			if (fSuppressFirstClose) {
+				fSuppressFirstClose = false;
+				return;
+			}
 			PostMessage(B_QUIT_REQUESTED);
+		}
 	}
 
 private:
@@ -99,6 +115,7 @@ private:
 
 	BSlider*	fSlider;
 	BStringView* fLabel;
+	bool		fSuppressFirstClose;
 };
 
 
