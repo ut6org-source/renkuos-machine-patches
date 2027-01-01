@@ -16,6 +16,8 @@
 #include <Deskbar.h>
 #include <MenuItem.h>
 #include <Message.h>
+#include <Messenger.h>
+#include <OS.h>
 #include <PopUpMenu.h>
 #include <Screen.h>
 #include <Slider.h>
@@ -27,6 +29,7 @@ const char* kDeskbarItemName = "BrightnessApplet";
 
 static const uint32 kMsgRemoveFromDeskbar = 'rmvd';
 static const uint32 kMsgSliderChanged = 'slch';
+static const uint32 kMsgPopupCloseRequest = 'clsp';
 
 static const float kIconSize = 16.0f;
 static const float kWheelStep = 0.05f;
@@ -38,12 +41,20 @@ static const float kMinimumLevel = 0.05f;
 
 class BrightnessPopupWindow : public BWindow {
 public:
-	BrightnessPopupWindow(BPoint where, bool supported, float value)
+	BrightnessPopupWindow(BPoint where, BRect iconFrame, bool supported,
+			float value, const BMessenger& owner)
 		:
 		BWindow(BRect(where, where + BPoint(189, 44)), "Brightness",
 			B_BORDERED_WINDOW_LOOK, B_FLOATING_ALL_WINDOW_FEEL,
 			B_NOT_RESIZABLE | B_NOT_ZOOMABLE),
-		fSuppressFirstClose(true)
+		fOwner(owner),
+		fIconFrame(iconFrame),
+		fBackground(NULL),
+		fSlider(NULL),
+		fLabel(NULL),
+		fSeenActivation(false),
+		fWatcherThread(-1),
+		fStopWatcher(false)
 	{
 		// NOTE: the feel must be B_FLOATING_ALL_WINDOW_FEEL. A popup
 		// hosted by Deskbar with B_FLOATING_APP_WINDOW_FEEL is only
@@ -52,10 +63,10 @@ public:
 		// exists (correct frame, not hidden) but is never displayed.
 		// Deskbar's own tray popup (CalendarMenuWindow) uses
 		// B_FLOATING_ALL_WINDOW_FEEL for the same reason.
-		BView* background = new BView(Bounds(), "background",
+		fBackground = new BView(Bounds(), "background",
 			B_FOLLOW_ALL_SIDES, B_WILL_DRAW);
-		background->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
-		AddChild(background);
+		fBackground->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+		AddChild(fBackground);
 
 		if (supported) {
 			fSlider = new BSlider(BRect(8, 4, 181, 24), "slider",
@@ -63,19 +74,46 @@ public:
 				B_HORIZONTAL);
 			fSlider->SetValue((int32)(value * 100.0f + 0.5f));
 			fSlider->SetModificationMessage(new BMessage(kMsgSliderChanged));
-			background->AddChild(fSlider);
+			fBackground->AddChild(fSlider);
 
 			fLabel = new BStringView(BRect(8, 26, 181, 42), "label", "");
 			fLabel->SetAlignment(B_ALIGN_CENTER);
-			background->AddChild(fLabel);
+			fBackground->AddChild(fLabel);
 			_UpdateLabel();
 		} else {
-			fSlider = NULL;
 			fLabel = new BStringView(BRect(8, 12, 181, 30), "label",
 				"Brightness is not supported.");
 			fLabel->SetAlignment(B_ALIGN_CENTER);
-			background->AddChild(fLabel);
+			fBackground->AddChild(fLabel);
 		}
+	}
+
+	virtual void Show()
+	{
+		BWindow::Show();
+
+		// Start the outside-press watcher (see _WatcherThread).
+		fStopWatcher = false;
+		fWatcherThread = spawn_thread(_WatcherThread,
+			"brightness watcher", B_NORMAL_PRIORITY, this);
+		if (fWatcherThread >= 0)
+			resume_thread(fWatcherThread);
+	}
+
+	virtual void Quit()
+	{
+		// Stop the watcher before tearing anything down. The watcher
+		// checks fStopWatcher first and only ever holds the window
+		// lock briefly (LockWithTimeout), so waiting for it here --
+		// possibly with the lock already held by our caller -- cannot
+		// deadlock.
+		if (fWatcherThread >= 0) {
+			fStopWatcher = true;
+			status_t result;
+			wait_for_thread(fWatcherThread, &result);
+			fWatcherThread = -1;
+		}
+		BWindow::Quit();
 	}
 
 	virtual void MessageReceived(BMessage* message)
@@ -93,19 +131,97 @@ public:
 	virtual void WindowActivated(bool active)
 	{
 		BWindow::WindowActivated(active);
-		if (!active) {
-			// The click sequence that opened the popup produces a
-			// spurious first deactivation; ignore exactly one, like
-			// Deskbar's own CalendarMenuWindow does.
-			if (fSuppressFirstClose) {
-				fSuppressFirstClose = false;
-				return;
-			}
-			PostMessage(B_QUIT_REQUESTED);
+		if (active) {
+			fSeenActivation = true;
+			return;
+		}
+		// Close on deactivation, but only once the popup has actually
+		// been activated. A traced click-through on the VersaPro
+		// (2027-01-01) showed the real sequence is Show() ->
+		// WindowActivated(true) -> WindowActivated(false) on the first
+		// genuine outside click: no spurious deactivation arrives at
+		// open time, so an unconditional "ignore the first close"
+		// guard (the earlier CalendarMenuWindow-style approach) eats
+		// the genuine close and, the window already being inactive,
+		// no second deactivation ever follows. Gating on the seen
+		// activation covers a hypothetical pre-activation deactivation
+		// without ever eating a real one: activation changes are
+		// delivered in order, so a deactivation that follows a real
+		// activation is always genuine.
+		//
+		// The popup never quits itself. It asks the owning view to
+		// close it, so BrightnessView stays the sole owner of the
+		// popup's lifetime (a self-quit would leave the view's fPopup
+		// pointing at freed memory).
+		if (fSeenActivation) {
+			BMessage message(kMsgPopupCloseRequest);
+			fOwner.SendMessage(&message);
 		}
 	}
 
 private:
+	static status_t _WatcherThread(void* data)
+	{
+		BrightnessPopupWindow* window
+			= static_cast<BrightnessPopupWindow*>(data);
+
+		// Close the popup on the first mouse press that lands outside
+		// both the popup and the tray icon, no matter which
+		// application receives the press. WindowActivated alone
+		// cannot do this: the popup is hosted by Deskbar, so a click
+		// on the Deskbar itself -- the same application -- never
+		// deactivates it, and the popup stayed open. (Deskbar's own
+		// popups only ever close via activation, so there is no
+		// in-tree pattern to copy for this; polling the global mouse
+		// state while the popup is open is the standard approach.)
+		//
+		// Two presses must not close the popup:
+		// - The click that opened it. The watcher arms only once
+		//   every button has been released, so the opening click --
+		//   whose button is still down when the popup appears -- is
+		//   never seen as an outside press. This waits for a state
+		//   instead of eating an event, so no genuine press can be
+		//   swallowed the way the earlier first-close guard did.
+		// - A press that starts inside the popup. That is a slider
+		//   drag; it must not close the popup even if the pointer
+		//   leaves the frame while the button is held.
+		// A press on the tray icon is also left alone: the view's
+		// own MouseDown handles it as a toggle.
+		bool armed = false;
+		bool pressStartedInside = false;
+
+		while (!window->fStopWatcher) {
+			BPoint point;
+			uint32 buttons = 0;
+			BRect frame;
+			if (window->LockWithTimeout(20000) == B_OK) {
+				window->fBackground->GetMouse(&point, &buttons, false);
+				window->fBackground->ConvertToScreen(&point);
+				frame = window->Frame();
+				window->Unlock();
+			} else {
+				snooze(25000);
+				continue;
+			}
+
+			if (buttons == 0) {
+				armed = true;
+				pressStartedInside = false;
+			} else if (!pressStartedInside) {
+				if (frame.Contains(point)
+					|| window->fIconFrame.Contains(point)) {
+					pressStartedInside = true;
+				} else if (armed) {
+					BMessage message(kMsgPopupCloseRequest);
+					window->fOwner.SendMessage(&message);
+					break;
+				}
+			}
+			snooze(25000);
+		}
+		return 0;
+	}
+
 	void _UpdateLabel()
 	{
 		char text[16];
@@ -113,9 +229,14 @@ private:
 		fLabel->SetText(text);
 	}
 
+	BMessenger	fOwner;
+	BRect		fIconFrame;
+	BView*		fBackground;
 	BSlider*	fSlider;
 	BStringView* fLabel;
-	bool		fSuppressFirstClose;
+	bool		fSeenActivation;
+	thread_id	fWatcherThread;
+	volatile bool fStopWatcher;
 };
 
 
@@ -256,6 +377,14 @@ BrightnessView::MessageReceived(BMessage* message)
 			}
 			break;
 		}
+		case kMsgPopupCloseRequest:
+		{
+			// The popup asked to be closed (it deactivated after
+			// having been active). Teardown happens here, in the
+			// owner, never inside the popup itself.
+			_ClosePopup();
+			break;
+		}
 		case kMsgRemoveFromDeskbar:
 		{
 			BDeskbar deskbar;
@@ -313,6 +442,10 @@ BrightnessView::_OpenPopup()
 	_ReadBrightness(&value);
 	fLastValue = value;
 
+	// The popup's outside-press watcher needs the icon's screen
+	// frame so it can leave presses on the icon to our own toggle.
+	BRect iconFrame = ConvertToScreen(Bounds());
+
 	BPoint where = ConvertToScreen(BPoint(Bounds().left, Bounds().bottom));
 	BScreen screen;
 	BRect screenFrame = screen.Frame();
@@ -326,7 +459,9 @@ BrightnessView::_OpenPopup()
 	if (where.x < 0.0f)
 		where.x = 0.0f;
 
-	fPopup = new BrightnessPopupWindow(where, fSupported, value);
+	BMessenger owner(this, Window());
+	fPopup = new BrightnessPopupWindow(where, iconFrame, fSupported,
+		value, owner);
 	fPopup->Show();
 }
 
