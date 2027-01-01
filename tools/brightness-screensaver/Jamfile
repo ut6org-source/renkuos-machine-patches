@@ -1,0 +1,11 @@
+SubDir HAIKU_TOP src add-ons screen_savers brightnesssaver ;
+
+UsePrivateHeaders screen_saver ;
+	# For BuildDefaultSettingsView
+
+AddResources BrightnessSaver : BrightnessSaver.rdef ;
+
+ScreenSaver BrightnessSaver :
+	BrightnessSaver.cpp :
+	be libscreensaver.so [ TargetLibsupc++ ]
+;

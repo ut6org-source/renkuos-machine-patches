@@ -1,0 +1,11 @@
+SubDir HAIKU_TOP src apps brightnesssavertools ;
+
+Application BrightnessProbe :
+	BrightnessProbe.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+Application SaverSettings :
+	SaverSettings.cpp
+	: be [ TargetLibsupc++ ]
+;
