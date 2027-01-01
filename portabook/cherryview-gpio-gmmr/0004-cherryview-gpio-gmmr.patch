@@ -1,0 +1,427 @@
+diff --git a/src/add-ons/kernel/drivers/gpio/Jamfile b/src/add-ons/kernel/drivers/gpio/Jamfile
+index f5dc8377..fafdd904 100644
+--- a/src/add-ons/kernel/drivers/gpio/Jamfile
++++ b/src/add-ons/kernel/drivers/gpio/Jamfile
+@@ -4,3 +4,4 @@ SubDir HAIKU_TOP src add-ons kernel drivers gpio ;
+ 
+ SubInclude HAIKU_TOP src add-ons kernel drivers gpio baytrail_gpio ;
+ SubInclude HAIKU_TOP src add-ons kernel drivers gpio mars_status_led ;
++SubInclude HAIKU_TOP src add-ons kernel drivers gpio cherryview_gpio ;
+diff --git a/src/add-ons/kernel/drivers/gpio/cherryview_gpio/Jamfile b/src/add-ons/kernel/drivers/gpio/cherryview_gpio/Jamfile
+new file mode 100644
+index 00000000..63c7dc45
+--- /dev/null
++++ b/src/add-ons/kernel/drivers/gpio/cherryview_gpio/Jamfile
+@@ -0,0 +1,13 @@
++# SPDX-License-Identifier: MIT
++
++SubDir HAIKU_TOP src add-ons kernel drivers gpio cherryview_gpio ;
++
++UsePrivateKernelHeaders ;
++UsePrivateHeaders drivers ;
++
++SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica include ] ;
++SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica include platform ] ;
++
++KernelAddon cherryview_gpio :
++	cherryview_gpio.cpp
++	;
+diff --git a/src/add-ons/kernel/drivers/gpio/cherryview_gpio/cherryview_gpio.cpp b/src/add-ons/kernel/drivers/gpio/cherryview_gpio/cherryview_gpio.cpp
+new file mode 100644
+index 00000000..35338960
+--- /dev/null
++++ b/src/add-ons/kernel/drivers/gpio/cherryview_gpio/cherryview_gpio.cpp
+@@ -0,0 +1,393 @@
++/*
++ * Copyright 2027. All rights reserved.
++ * Distributed under the terms of the MIT license.
++ * SPDX-License-Identifier: MIT
++ */
++
++
++/*!	Driver for the GPIO controllers of the Intel Atom x5/x7 (Cherry Trail)
++	SoC, ACPI "INT33FF".
++
++	Each of the four controllers (communities) is its own ACPI device:
++	Southwest (_UID 1), North (_UID 2), East (_UID 3) and Southeast
++	(_UID 4). AML accesses their register blocks not only through
++	GeneralPurposeIo fields, but also directly through a per-controller
++	vendor defined operation region called GMMR, whose address space ID
++	depends on the community (0x91 to 0x94). The address the interpreter
++	hands to the handler is the byte offset inside the register block of
++	the controller, and accesses are up to 32 bits wide.
++
++	The firmware relies on these accesses, and during sleep transitions
++	they become fatal: \_PTS works on GMMR fields of the North controller
++	(among them the GPTS field of \_SB.GPO1), and without a handler for
++	the region preparing sleep state S5 aborts, so the machine cannot
++	power off. Seen on the KING JIM PortaBook XMC10, where shutdown
++	stopped at the "safe to power off" window.
++
++	This driver only installs the GMMR address space handler of each
++	controller, backed by the register block of its _CRS. Pin control
++	and GPIO events are not implemented.
++*/
++
++
++#include <ACPI.h>
++#include <ByteOrder.h>
++#include <Drivers.h>
++#include <Errors.h>
++#include <KernelExport.h>
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <lock.h>
++#include <util/AutoLock.h>
++
++extern "C" {
++#	include "acpi.h"
++}
++
++
++#define CHERRYVIEW_GPIO_DRIVER_NAME	"drivers/gpio/cherryview_gpio/driver_v1"
++
++#define ACPI_NAME_CHERRYVIEW_GPIO	"INT33FF"
++
++//#define TRACE_CHERRYVIEW_GPIO
++#ifdef TRACE_CHERRYVIEW_GPIO
++#	define TRACE(x...)	dprintf("cherryview_gpio: " x)
++#else
++#	define TRACE(x...)
++#endif
++#define ERROR(x...)		dprintf("cherryview_gpio: " x)
++
++
++struct community_info {
++	const char*	uid;
++	const char*	name;
++	uint32		spaceId;
++};
++
++// The address space IDs are the ones of the Intel reference firmware for
++// this SoC; the same assignment is used by other operating systems.
++static const community_info kCommunities[] = {
++	{ "1", "Southwest", 0x91 },
++	{ "2", "North",     0x92 },
++	{ "3", "East",      0x93 },
++	{ "4", "Southeast", 0x94 },
++};
++
++
++struct gpio_controller {
++	device_node*				node;
++	acpi_device_module_info*	acpi;
++	acpi_device					acpiCookie;
++	const community_info*		community;
++	phys_addr_t					physicalBase;
++	uint32						length;
++	area_id						area;
++	addr_t						registers;
++	mutex						lock;
++	bool						regionHandlerInstalled;
++};
++
++
++static device_manager_info* sDeviceManager;
++
++
++//	#pragma mark - GMMR region handler
++
++
++static acpi_status
++gmmr_region_handler(uint32 function, acpi_physical_address address,
++	uint32 bitWidth, int* _value, void* handlerContext, void* regionContext)
++{
++	gpio_controller* controller = (gpio_controller*)handlerContext;
++	uint64* value = (uint64*)_value;
++		// ACPICA passes a pointer to a 64-bit value
++
++	if (controller == NULL || controller->registers == 0)
++		return AE_BAD_PARAMETER;
++	if (bitWidth == 0 || (bitWidth % 8) != 0)
++		return AE_BAD_PARAMETER;
++
++	uint32 byteWidth = bitWidth / 8;
++	if (address + byteWidth > controller->length)
++		return AE_BAD_PARAMETER;
++
++	bool write = (function & ACPI_IO_MASK) == ACPI_WRITE;
++	volatile uint8* target = (volatile uint8*)controller->registers + address;
++
++	MutexLocker locker(controller->lock);
++
++	if (byteWidth <= sizeof(uint64)) {
++		uint64 data = write ? *value : 0;
++		uint8 bytes[sizeof(uint64)];
++		switch (byteWidth) {
++			case 1:
++				if (write)
++					*target = (uint8)data;
++				else
++					data = *target;
++				break;
++			case 2:
++				if (write)
++					*(volatile uint16*)target = (uint16)data;
++				else
++					data = *(volatile uint16*)target;
++				break;
++			case 4:
++				if (write) {
++					*(volatile uint32*)target = (uint32)data;
++					// Read back, so the write has reached the hardware
++					// before the interpreter continues.
++					(void)*(volatile uint32*)target;
++				} else
++					data = *(volatile uint32*)target;
++				break;
++			default:
++				// Widths that are not a power of two (3, 5 to 8 bytes)
++				// go through the byte path.
++				memcpy(bytes, &data, byteWidth);
++				for (uint32 i = 0; i < byteWidth; i++) {
++					if (write)
++						target[i] = bytes[i];
++					else
++						bytes[i] = target[i];
++				}
++				if (!write) {
++					data = 0;
++					memcpy(&data, bytes, byteWidth);
++				}
++				break;
++		}
++		if (!write)
++			*value = data;
++		TRACE("%s: %s %#" B_PRIx32 " bits at %#" B_PRIx64 ": %#" B_PRIx64
++			"\n", controller->community->name, write ? "write" : "read",
++			bitWidth, (uint64)address, write ? *value : data);
++	} else {
++		// Buffer fields wider than 64 bits: the value points to the
++		// buffer itself, transfer it byte by byte.
++		uint8* buffer = (uint8*)_value;
++		for (uint32 i = 0; i < byteWidth; i++) {
++			if (write)
++				target[i] = buffer[i];
++			else
++				buffer[i] = target[i];
++		}
++		if (write)
++			(void)*target;
++	}
++
++	return AE_OK;
++}
++
++
++static acpi_status
++gmmr_region_setup(acpi_handle region, uint32 function, void* handlerContext,
++	void** regionContext)
++{
++	if (function == ACPI_REGION_DEACTIVATE)
++		*regionContext = NULL;
++	else
++		*regionContext = handlerContext;
++
++	return AE_OK;
++}
++
++
++//	#pragma mark - driver module API
++
++
++static acpi_status
++parse_controller_resources(ACPI_RESOURCE* resource, void* context)
++{
++	gpio_controller* controller = (gpio_controller*)context;
++
++	switch (resource->Type) {
++		case ACPI_RESOURCE_TYPE_FIXED_MEMORY32:
++			controller->physicalBase
++				= resource->Data.FixedMemory32.Address;
++			controller->length
++				= resource->Data.FixedMemory32.AddressLength;
++			break;
++		case ACPI_RESOURCE_TYPE_MEMORY32:
++			controller->physicalBase = resource->Data.Memory32.Minimum;
++			controller->length = resource->Data.Memory32.AddressLength;
++			break;
++	}
++
++	return AE_OK;
++}
++
++
++static float
++cherryview_gpio_supports_device(device_node* parent)
++{
++	const char* bus;
++	if (sDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false)
++			!= B_OK || strcmp(bus, "acpi") != 0) {
++		return 0.0;
++	}
++
++	uint32 deviceType;
++	if (sDeviceManager->get_attr_uint32(parent, ACPI_DEVICE_TYPE_ITEM,
++			&deviceType, false) != B_OK || deviceType != ACPI_TYPE_DEVICE) {
++		return 0.0;
++	}
++
++	const char* hid;
++	if (sDeviceManager->get_attr_string(parent, ACPI_DEVICE_HID_ITEM, &hid,
++			false) != B_OK || strcmp(hid, ACPI_NAME_CHERRYVIEW_GPIO) != 0) {
++		return 0.0;
++	}
++
++	return 0.5;
++}
++
++
++static status_t
++cherryview_gpio_register_device(device_node* node)
++{
++	device_attr attrs[] = {
++		{ B_DEVICE_PRETTY_NAME, B_STRING_TYPE,
++			{ .string = "Intel Cherry Trail GPIO controller" }},
++		// The ACPI interpreter may access the registers at any time,
++		// including while preparing a sleep state.
++		{ B_DEVICE_FLAGS, B_UINT32_TYPE, { .ui32 = B_KEEP_DRIVER_LOADED }},
++		{ NULL }
++	};
++
++	return sDeviceManager->register_node(node, CHERRYVIEW_GPIO_DRIVER_NAME,
++		attrs, NULL, NULL);
++}
++
++
++static status_t
++cherryview_gpio_init_driver(device_node* node, void** _driverCookie)
++{
++	gpio_controller* controller
++		= (gpio_controller*)calloc(1, sizeof(gpio_controller));
++	if (controller == NULL)
++		return B_NO_MEMORY;
++
++	controller->node = node;
++	controller->area = -1;
++	mutex_init(&controller->lock, "cherryview_gpio");
++
++	device_node* parent = sDeviceManager->get_parent_node(node);
++	sDeviceManager->get_driver(parent, (driver_module_info**)&controller->acpi,
++		(void**)&controller->acpiCookie);
++
++	const char* uid = NULL;
++	sDeviceManager->get_attr_string(parent, ACPI_DEVICE_UID_ITEM, &uid, false);
++	for (uint32 i = 0; uid != NULL && i < B_COUNT_OF(kCommunities); i++) {
++		if (strcmp(uid, kCommunities[i].uid) == 0)
++			controller->community = &kCommunities[i];
++	}
++	sDeviceManager->put_node(parent);
++
++	if (controller->community == NULL) {
++		// A controller without a GMMR region (for example _UID 5 on the
++		// PortaBook) needs nothing from this driver.
++		ERROR("unknown _UID %s, not binding\n", uid != NULL ? uid : "(none)");
++		mutex_destroy(&controller->lock);
++		free(controller);
++		return B_ERROR;
++	}
++
++	status_t status = controller->acpi->walk_resources(
++		controller->acpiCookie, (char*)"_CRS", parse_controller_resources,
++		controller);
++	if (status != B_OK || controller->physicalBase == 0
++		|| controller->length == 0) {
++		ERROR("%s: no memory resource\n", controller->community->name);
++		mutex_destroy(&controller->lock);
++		free(controller);
++		return B_ERROR;
++	}
++
++	controller->area = map_physical_memory("Cherry Trail GPIO registers",
++		controller->physicalBase, controller->length, B_ANY_KERNEL_ADDRESS,
++		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
++		(void**)&controller->registers);
++	if (controller->area < 0) {
++		ERROR("%s: mapping the registers failed\n",
++			controller->community->name);
++		status = controller->area;
++		mutex_destroy(&controller->lock);
++		free(controller);
++		return status;
++	}
++
++	// Installing the handler runs the _REG method of the controller,
++	// which tells the AML code that the GMMR fields are available.
++	status = controller->acpi->install_address_space_handler(
++		controller->acpiCookie, controller->community->spaceId,
++		gmmr_region_handler, gmmr_region_setup, controller);
++	if (status != B_OK) {
++		ERROR("%s: installing the GMMR region handler failed\n",
++			controller->community->name);
++		delete_area(controller->area);
++		mutex_destroy(&controller->lock);
++		free(controller);
++		return status;
++	}
++	controller->regionHandlerInstalled = true;
++
++	dprintf("cherryview_gpio: %s at %#" B_PRIxPHYSADDR ", GMMR space %#"
++		B_PRIx32 "\n", controller->community->name,
++		controller->physicalBase, controller->community->spaceId);
++
++	*_driverCookie = controller;
++	return B_OK;
++}
++
++
++static void
++cherryview_gpio_uninit_driver(void* driverCookie)
++{
++	gpio_controller* controller = (gpio_controller*)driverCookie;
++
++	// The driver stays loaded (B_KEEP_DRIVER_LOADED); this only runs
++	// when the device goes away.
++	if (controller->regionHandlerInstalled) {
++		controller->acpi->remove_address_space_handler(
++			controller->acpiCookie, controller->community->spaceId,
++			gmmr_region_handler);
++	}
++	if (controller->area >= 0)
++		delete_area(controller->area);
++
++	mutex_destroy(&controller->lock);
++	free(controller);
++}
++
++
++module_dependency module_dependencies[] = {
++	{ B_DEVICE_MANAGER_MODULE_NAME, (module_info**)&sDeviceManager },
++	{}
++};
++
++
++static driver_module_info sCherryviewGPIODriverModule = {
++	{
++		CHERRYVIEW_GPIO_DRIVER_NAME,
++		0,
++		NULL
++	},
++
++	cherryview_gpio_supports_device,
++	cherryview_gpio_register_device,
++	cherryview_gpio_init_driver,
++	cherryview_gpio_uninit_driver,
++	NULL,	// register child devices
++	NULL,	// rescan
++	NULL,	// removed
++};
++
++
++module_info* modules[] = {
++	(module_info*)&sCherryviewGPIODriverModule,
++	NULL
++};
