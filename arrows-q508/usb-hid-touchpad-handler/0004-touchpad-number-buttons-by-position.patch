@@ -1,0 +1,55 @@
+diff --git a/src/add-ons/kernel/drivers/input/hid_shared/TouchpadProtocolHandler.cpp b/src/add-ons/kernel/drivers/input/hid_shared/TouchpadProtocolHandler.cpp
+--- a/src/add-ons/kernel/drivers/input/hid_shared/TouchpadProtocolHandler.cpp
++++ b/src/add-ons/kernel/drivers/input/hid_shared/TouchpadProtocolHandler.cpp
+@@ -134,6 +134,15 @@
+ 		handler->fContactCount = inputReport->FindItem(
+ 			B_HID_USAGE_PAGE_DIGITIZER, B_HID_UID_DIG_CONTACT_COUNT);
+ 
++		// The buttons are numbered by their position within this
++		// collection, not by their usage number: a pad may number its
++		// buttons from Button 2 on, with Button 1 belonging to the
++		// mouse collection of the same device. Reporting the usage
++		// number as the button number would make the left button act
++		// as the right one.
++		HIDReportItem* buttonItems[HID_TOUCHPAD_MAX_BUTTONS];
++		uint32 buttonUsages[HID_TOUCHPAD_MAX_BUTTONS];
++		uint32 buttonItemCount = 0;
+ 		for (uint32 j = 0; j < inputReport->CountItems(); j++) {
+ 			HIDReportItem* item = inputReport->ItemAt(j);
+ 			if (item == NULL || !item->HasData()
+@@ -142,10 +151,32 @@
+ 				|| item->UsageID() > HID_TOUCHPAD_MAX_BUTTONS) {
+ 				continue;
+ 			}
+-			handler->fButtons[item->UsageID() - 1] = item;
+-			handler->fButtonCount = max_c(handler->fButtonCount,
+-				(uint32)item->UsageID());
++
++			uint32 usage = item->UsageID();
++			uint32 position = 0;
++			while (position < buttonItemCount
++				&& buttonUsages[position] < usage) {
++				position++;
++			}
++			if (position < buttonItemCount
++				&& buttonUsages[position] == usage) {
++				// The same button twice: the later item wins.
++				buttonItems[position] = item;
++				continue;
++			}
++			if (buttonItemCount == HID_TOUCHPAD_MAX_BUTTONS)
++				continue;
++			for (uint32 k = buttonItemCount; k > position; k--) {
++				buttonItems[k] = buttonItems[k - 1];
++				buttonUsages[k] = buttonUsages[k - 1];
++			}
++			buttonItems[position] = item;
++			buttonUsages[position] = usage;
++			buttonItemCount++;
+ 		}
++		for (uint32 j = 0; j < buttonItemCount; j++)
++			handler->fButtons[j] = buttonItems[j];
++		handler->fButtonCount = buttonItemCount;
+ 
+ 		HIDReportItem* x = fingers[0].x;
+ 		HIDReportItem* y = fingers[0].y;

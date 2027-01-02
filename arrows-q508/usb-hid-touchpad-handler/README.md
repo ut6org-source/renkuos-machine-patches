@@ -122,6 +122,43 @@ is 1」「button switch is 1」** が出た。ファームの受理が初めて
   戻してあり、最終ツリーの TouchpadProtocolHandler.cpp は
   0002 の状態とバイト単位で同一
 
+## 続編 (0004): ボタン番号をコレクション内の位置で振り直す
+
+0003 でタッチパッド経路が生き、二本指スクロールは動作した
+(ユーザー確認)。残った不具合は物理クリックの左右:
+左クリックが右クリックになり、右クリックは中クリック相当の
+挙動だった。2本指で押し込みながらスクロールしようとすると
+右クリックメニューが出るのも同じ原因。
+
+原因は記述子にある: このパッドの Touch Pad コレクションの
+入力レポート4が持つボタンは **Button 2 / Button 3 のみ** で、
+Button 1 は同じデバイスの Mouse コレクション側にある。
+`TouchpadProtocolHandler::AddHandlers` は usage 番号をそのまま
+ボタン番号に写していた (`fButtons[usageID - 1]`) ため、
+Button 2 → 右ボタン、Button 3 → 中ボタンになっていた。
+
+修正 (0004-touchpad-number-buttons-by-position.patch、
+`hid_shared/TouchpadProtocolHandler.cpp` のみ):
+
+- ボタン item を usage の昇順に集め、コレクション内の位置で
+  0 始まりに振り直して `fButtons[]` に格納する。`fButtonCount`
+  も実個数になる。同 usage の重複は後の item が勝つ (従来通り)
+- Button 1 から始まる通常のパッドでは並びも個数も変わらない
+  ため無影響
+
+syslog の "touchpad: report 4, ..." 行に出るボタン数が、本機
+では 3 → 2 に変わるのが機械確認できる印になる。
+
+### 0004 の投入物 (2027-01-03)
+
+- ビルド: cfy7 ツリーで `jam -q usb_hid i2c_hid` 成功
+  (共有コードのため i2c_hid のリンクも確認)
+- バイナリ md5 `c713a6eef445210e14711ab8a21f61d3` を
+  non-packaged の同パスに rename で設置
+- 旧ビルド (0003、md5 `20a7c8f79549488c9f15e99db88b2d30`) は
+  実機の `~/usb_hid-handler-v6.bak` にバックアップ
+- クリックの左右が正しいかは本人の手で確認
+
 ## 投入物 (2027-01-02、実機 hrev60072+5490)
 
 - ビルド: cfy7 ツリーで `jam -q usb_hid`
