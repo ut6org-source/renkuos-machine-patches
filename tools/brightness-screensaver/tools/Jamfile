@@ -9,3 +9,53 @@ Application SaverSettings :
 	SaverSettings.cpp
 	: be [ TargetLibsupc++ ]
 ;
+
+Application SaverDump :
+	SaverDump.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+Application SaverFix :
+	SaverFix.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+Application SaverState :
+	SaverState.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+Application BSample :
+	BSample.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+Application BRamp :
+	BRamp.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+Application FrameCheck :
+	FrameCheck.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+Application FFrame :
+	FFrame.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+Application TabSet :
+	TabSet.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+Application Shot :
+	Shot.cpp
+	: be translation [ TargetLibsupc++ ]
+;
+
+Application ConfigCheck :
+	ConfigCheck.cpp
+	: be libscreensaver.so [ TargetLibsupc++ ]
+;

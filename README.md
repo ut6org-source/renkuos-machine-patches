@@ -72,7 +72,7 @@ PortaBook の ACPI ID 追加は、該当コントローラが無いマシンで�
 | ツール | 内容 |
 |---|---|
 | [tools/deskbar-brightness-applet](tools/deskbar-brightness-applet/) ― BrightnessApplet | Deskbar トレイ常駐の輝度調整アプレット。クリックでスライダ、ホイールで段階変更。`BScreen` の輝度 API を使う汎用アプリで、機種固有パッチではない（PortaBook では PMIC 輝度パッチ 0003 の経路に乗る）。ビルド済み・実機表示確認はこれから |
-| [tools/brightness-screensaver](tools/brightness-screensaver/) ― BrightnessSaver | バックライトを落とすスクリーンセーバモジュール。Haiku のブランカは輝度に触らないため黒画面でもバックライトが点いたままになる穴を、`BScreen` だけで塞ぐ：起動時に現在値を覚えて 0 にし、解除時に復元（未対応時はただの黒セーバ）。VersaPro 実機で読み戻し検証済み（1.0→0.0→1.0）、目視確認はこれから |
+| [tools/brightness-screensaver](tools/brightness-screensaver/) ― BrightnessSaver | バックライトを落とすスクリーンセーバモジュール。Haiku のブランカは輝度に触らないため黒画面でもバックライトが点いたままになる穴を、`BScreen` だけで塞ぐ。v3: カウントダウン表示（キャプチャした画面の上に大きな数字）・輝度フェード（専用スレッドで8ms刻み、実測249段/2秒）・ブラウン管風オフエフェクト（なし／消える時だけ、速度調整可、実測約22–28fps）、解除時は即時復元。CRT のつく側エフェクトは標準ブランカの制約で実装不可と実機検証で確定し、v3 で選択肢を削除。VersaPro 実機で読み戻し検証済み、目視確認はこれから |
 
 ## 動作確認ビルド
 
