@@ -1,0 +1,65 @@
+# ARROWS Tab Q508/SE: USB PTP タッチパッドの有効化 (usb_hid)
+
+Q508/SE のキーボードドックのタッチパッド (ELAN 04F3:307B
+"ITE Device(8910)"、USB コンポジット) は Windows Precision Touchpad
+(PTP) で、二本指の生データも Device Mode 切替の Feature も持っている。
+しかし stock の usb_hid ではタッチパッドとして扱われず、電源投入時の
+マウスモードのまま素のマウスとして動くため、二本指スクロールが
+できず、タップもファーム固定で設定手段が無かった。
+
+これは機種固有の quirk ではなく、**汎用的な PTP 有効化**である。
+ツリーの hid_shared には完成済みの `TouchpadProtocolHandler` があり、
+input_server 側にも二本指スクロール／タップの生成 (movement_maker) と
+Input 環境設定のタッチパッドパネルが既にある。塞いでいたのは
+usb_hid 側の2点だけ (i2c_hid 側 Jamfile のコメントが両方を明示している):
+
+1. **ハンドラが組み込まれていない**
+   `i2c_hid/Jamfile` だけが `-DHID_TOUCHPAD_PROTOCOL_HANDLER` を定義し
+   `TouchpadProtocolHandler.cpp` をリンクする。usb_hid は
+   ContactTracker だけで本体を外していたため、`ProtocolHandler::
+   AddHandlers` のタッチパッド分岐が USB ではコンパイルされず、
+   Touch Pad コレクションは TabletProtocolHandler (1点追従) に落ちた。
+2. **SendReport が Feature を Feature として送れない**
+   `usb_hid/HIDDevice::SendReport()` は SET_REPORT の wValue を
+   `0x200 | ID` (Report Type=Output) に固定していた。PTP のモード
+   切替 (Device Mode, Dig 0x52) は Feature (`0x300 | ID`) でないと
+   デバイスが受理しない。
+
+## 修正 (0001-usb-hid-enable-ptp-touchpad-handler.patch)
+
+- `usb_hid/Jamfile`: `-DHID_TOUCHPAD_PROTOCOL_HANDLER` を定義し
+  `TouchpadProtocolHandler.cpp` を KernelAddon に追加
+  (i2c_hid の Jamfile と同じ形)
+- `usb_hid/HIDDevice.cpp` `SendReport()`: wValue の Report Type を
+  レポート実型から組み立てる (i2c_hid の SendReport と同じ対応表:
+  Input=1 / Output=2 / Feature=3)。従来の Output レポート
+  (キーボード LED 等) は `0x200 | ID` のままで挙動不変
+
+有効化されれば、ハンドラが Device Mode=3 に切り替え →
+`input/touchpad/usb/0` が生え → 既存の movement_maker と
+`Touchpad_settings` で二本指スクロール／タップが効くようになる。
+タップは PTP 規格上ホスト生成であり、デバイス側にタップ設定は
+存在しない。副次効果として、マウスモードのファーム製タップは
+止まり、OS 側のタップ挙動に置き換わる。
+
+## 投入物 (2027-01-02、実機 hrev60072+5490)
+
+- ビルド: cfy7 ツリーで `jam -q usb_hid`
+- バイナリ md5 `171ad314c0fc2fb335fdd0fb9546ee98` を
+  `/boot/system/non-packaged/add-ons/kernel/drivers/bin/usb_hid`
+  に rename で設置し、
+  `/boot/system/non-packaged/add-ons/kernel/drivers/dev/input/usb_hid`
+  から `../../bin/usb_hid` へシンボリックリンク
+- stock (packaged) の usb_hid は無傷
+  (md5 `d15636bf23d07ce9f17c348d3c38c5da`)。non-packaged 側に
+  usb_hid は元々無かったので、戻す場合は non-packaged 側の2点を
+  消すだけ
+
+## 検証 (再起動後に確認する事項)
+
+- syslog に "touchpad: report 4, ..." の行が出る
+  (ITE Device(8910) がモード切替を受理した証拠)
+- `/dev/input/touchpad/usb/0` が公開される
+- 切替後、パッドの Mouse コレクション (レポート ID 1) が黙ること
+  (黙らないと素のマウスと二重に動く)
+- 二本指スクロール／タップの実ジェスチャと操作感は本人の手で確認

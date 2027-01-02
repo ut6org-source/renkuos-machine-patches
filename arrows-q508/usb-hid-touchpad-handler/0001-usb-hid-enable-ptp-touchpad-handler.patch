@@ -1,0 +1,61 @@
+diff --git a/src/add-ons/kernel/drivers/input/usb_hid/HIDDevice.cpp b/src/add-ons/kernel/drivers/input/usb_hid/HIDDevice.cpp
+index 920aabcb..6f002d87 100644
+--- a/src/add-ons/kernel/drivers/input/usb_hid/HIDDevice.cpp
++++ b/src/add-ons/kernel/drivers/input/usb_hid/HIDDevice.cpp
+@@ -374,11 +374,32 @@ HIDDevice::MaybeScheduleTransfer(HIDReport*)
+ status_t
+ HIDDevice::SendReport(HIDReport *report)
+ {
++	// The report type of the SET_REPORT command, mapped as in
++	// i2c_hid's SendReport(); HID_REPORT_TYPE_FEATURE is a different
++	// value. Feature reports must be sent as such, or devices will
++	// not accept them (e.g. the Precision Touchpad device-mode switch).
++	uint8 reportType = 0;
++
++	switch (report->Type()) {
++		case HID_REPORT_TYPE_INPUT:
++			reportType = 1;
++			break;
++
++		case HID_REPORT_TYPE_OUTPUT:
++			reportType = 2;
++			break;
++
++		case HID_REPORT_TYPE_FEATURE:
++			reportType = 3;
++			break;
++	}
++
+ 	size_t actualLength;
+ 	return gUSBModule->send_request(fDevice,
+ 		USB_REQTYPE_INTERFACE_OUT | USB_REQTYPE_CLASS,
+-		B_USB_REQUEST_HID_SET_REPORT, 0x200 | report->ID(), fInterfaceIndex,
+-		report->ReportSize(), report->CurrentReport(), &actualLength);
++		B_USB_REQUEST_HID_SET_REPORT, (reportType << 8) | report->ID(),
++		fInterfaceIndex, report->ReportSize(), report->CurrentReport(),
++		&actualLength);
+ }
+ 
+ 
+diff --git a/src/add-ons/kernel/drivers/input/usb_hid/Jamfile b/src/add-ons/kernel/drivers/input/usb_hid/Jamfile
+index 824f4ce0..f9d6a180 100644
+--- a/src/add-ons/kernel/drivers/input/usb_hid/Jamfile
++++ b/src/add-ons/kernel/drivers/input/usb_hid/Jamfile
+@@ -2,6 +2,11 @@ SubDir HAIKU_TOP src add-ons kernel drivers input usb_hid ;
+ 
+ SubDirC++Flags -fno-rtti -DKEYBOARD_SUPPORTS_KDL -DUSB_KDL ;
+ 
++# Precision Touchpads over USB: HIDDevice::SendReport() sends feature
++# reports as such, which the touchpad handler's device-mode switch
++# requires.
++SubDirC++Flags -DHID_TOUCHPAD_PROTOCOL_HANDLER ;
++
+ SubDirSysHdrs $(HAIKU_TOP) headers os drivers ;
+ SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers input hid_shared ;
+ UsePrivateHeaders [ FDirName kernel util ] input drivers device ;
+@@ -31,4 +36,5 @@ KernelAddon usb_hid :
+ 	MouseReportDecoder.cpp
+ 	TabletProtocolHandler.cpp
+ 	TouchpadContactTracker.cpp
++	TouchpadProtocolHandler.cpp
+ ;

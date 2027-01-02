@@ -15,6 +15,7 @@ Cherry Trail 機であり、PortaBook (XMC10) 用に作った平台パッチが
 | 内蔵オーディオ (RT5672) | [intel-lpe-rt5672-audio](intel-lpe-rt5672-audio/)（パッチは PortaBook と共有） | 検証済み（2027-01-02、テスト音を耳で確認） |
 | ネイティブ表示 | [intel-extreme-cherryview-ids](intel-extreme-cherryview-ids/)（パッチは PortaBook と共有） | 検証済み（2027-01-02、intel_extreme_000200 がバインド） |
 | 輝度調整 (PMIC) | [intel-extreme-pmic-backlight](intel-extreme-pmic-backlight/)（パッチは PortaBook 0003 を共有） | 検証済み（2027-01-02、キーボードの輝度キーで調整可能を本人が確認） |
+| タッチパッド (USB PTP) | [usb-hid-touchpad-handler](usb-hid-touchpad-handler/)（機種固有ではなく汎用的な PTP 有効化） | 設置済み・再起動後の確認待ち（2027-01-02） |
 
 キーボードについてはドライバの問題ではなく OS のキーマップ設定の
 問題だったため、パッチは無い。
