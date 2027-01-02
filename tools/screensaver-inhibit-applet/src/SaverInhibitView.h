@@ -15,6 +15,14 @@
  *   - "audio is playing" (a producer connected to the system mixer),
  *     behind a persistent on/off toggle.
  * The original timefade is restored only when neither remains.
+ *
+ * Automatic release (a condition dropping) is not immediate: it
+ * waits out a configurable release delay first. The idle time the
+ * input_server accumulates during inhibition is already far past
+ * the user's timefade, so restoring the value the moment the last
+ * condition drops would fire the saver instantly (observed on the
+ * VersaPro when audio playback ended). Manual cancel and the
+ * quit/crash restore paths bypass the delay.
  */
 #ifndef SAVER_INHIBIT_VIEW_H
 #define SAVER_INHIBIT_VIEW_H
@@ -34,6 +42,8 @@ enum {
 	kMsgInhibitCancel = 'cncl',
 	kMsgAudioToggle = 'atgl',		// flips, or bool "on" if present
 	kMsgCustomRequest = 'cstm',
+	kMsgSetReleaseDelay = 'rdly',	// int32 "seconds"
+	kMsgDelayCustomRequest = 'rdlc',
 	kMsgTick = 'tick',
 	kMsgRemoveFromDeskbar = 'rmvd'
 };
@@ -80,9 +90,12 @@ private:
 			void				_ShowMenu(BPoint where);
 			void				_OpenCustomWindow();
 			void				_CloseCustomWindow();
+			void				_OpenDelayWindow();
+			void				_CloseDelayWindow();
 
 			// Persisted state
 			bool				fAudioToggleOn;
+			int32				fReleaseDelaySeconds;
 
 			// Timed inhibit
 			bool				fTimedActive;
@@ -96,10 +109,19 @@ private:
 			bool				fInhibiting;
 			int32				fOriginalTimeFade;
 
+			// Automatic release waiting out the release delay:
+			// conditions have dropped but the override stays in
+			// place until fReleaseDeadline. Cancelled if a
+			// condition re-engages; bypassed by manual cancel
+			// and by quit/crash restore.
+			bool				fReleasePending;
+			bigtime_t			fReleaseDeadline;
+
 			bool				fStartupChecked;
 			thread_id			fTickerThread;
 			bool				fStopTicker;
 			BWindow*			fCustomWindow;
+			BWindow*			fDelayWindow;
 };
 
 #endif // SAVER_INHIBIT_VIEW_H

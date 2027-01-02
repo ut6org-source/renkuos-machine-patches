@@ -20,7 +20,18 @@
  * persists {inhibiting, original timefade} in its own settings
  * file. If a later instance finds that state still marked active,
  * the previous instance died holding the override, so it writes
- * the original timefade back before doing anything else.
+ * the original timefade back before doing anything else. That
+ * restore is immediate; it does not wait out a release delay that
+ * may have been pending when the previous instance died.
+ *
+ * Release delay (v1.1): when the last inhibit condition drops
+ * (audio disconnected, timed inhibit expired), the override is
+ * kept for a configurable delay before the original timefade is
+ * written back. Without it the saver fired the instant playback
+ * stopped: the idle time accumulated during inhibition is already
+ * past the restored timefade. A condition re-engaging during the
+ * delay cancels the pending release; manual cancel and quit
+ * restore immediately.
  */
 
 #include "SaverInhibitView.h"
@@ -36,6 +47,7 @@
 #include <FindDirectory.h>
 #include <MediaDefs.h>
 #include <MediaRoster.h>
+#include <Menu.h>
 #include <MenuItem.h>
 #include <Message.h>
 #include <Messenger.h>
@@ -142,14 +154,24 @@ _WriteTimeFade(int32 value)
 
 class CustomMinutesWindow : public BWindow {
 public:
-	CustomMinutesWindow(BPoint where, const BMessenger& target)
+	// On OK the window sends a message with what = resultWhat and an
+	// int32 field resultField holding minutes * multiplier (so the
+	// timed-inhibit dialog reports minutes, the release-delay dialog
+	// reports seconds). maxMinutes bounds the accepted input.
+	CustomMinutesWindow(BPoint where, const BMessenger& target,
+		const char* title, uint32 resultWhat, const char* resultField,
+		int32 multiplier, int32 maxMinutes)
 		:
-		BWindow(BRect(where, where + BPoint(229, 79)), "時間を指定",
+		BWindow(BRect(where, where + BPoint(229, 79)), title,
 			B_TITLED_WINDOW_LOOK, B_FLOATING_ALL_WINDOW_FEEL,
 			B_NOT_RESIZABLE | B_NOT_ZOOMABLE),
 		fTarget(target),
 		fText(NULL),
-		fSeenActivation(false)
+		fSeenActivation(false),
+		fResultWhat(resultWhat),
+		fResultField(resultField),
+		fMultiplier(multiplier),
+		fMaxMinutes(maxMinutes)
 	{
 		// NOTE: the feel must be B_FLOATING_ALL_WINDOW_FEEL, like the
 		// BrightnessApplet popup: a Deskbar-hosted window with
@@ -195,10 +217,11 @@ public:
 			case kMsgCustomOK:
 			{
 				int32 minutes = atoi(fText->Text());
-				if (minutes >= 1 && minutes <= 10080) {
-					BMessage start(kMsgInhibitTimed);
-					start.AddInt32("minutes", minutes);
-					fTarget.SendMessage(&start);
+				if (minutes >= 1 && minutes <= fMaxMinutes) {
+					BMessage result(fResultWhat);
+					result.AddInt32(fResultField,
+						minutes * fMultiplier);
+					fTarget.SendMessage(&result);
 					fTarget.SendMessage(kMsgCustomCloseRequest);
 				}
 				break;
@@ -216,6 +239,10 @@ private:
 	BMessenger	fTarget;
 	BTextControl* fText;
 	bool		fSeenActivation;
+	uint32		fResultWhat;
+	const char*	fResultField;
+	int32		fMultiplier;
+	int32		fMaxMinutes;
 };
 
 
@@ -233,7 +260,8 @@ SaverInhibitView::SaverInhibitView()
 	:
 	BView(BRect(0, 0, kIconSize - 1, kIconSize - 1), kDeskbarItemName,
 		B_FOLLOW_NONE, B_WILL_DRAW | B_NAVIGABLE),
-	fCustomWindow(NULL)
+	fCustomWindow(NULL),
+	fDelayWindow(NULL)
 {
 	_Init();
 }
@@ -242,7 +270,8 @@ SaverInhibitView::SaverInhibitView()
 SaverInhibitView::SaverInhibitView(BMessage* archive)
 	:
 	BView(archive),
-	fCustomWindow(NULL)
+	fCustomWindow(NULL),
+	fDelayWindow(NULL)
 {
 	_Init();
 }
@@ -251,7 +280,11 @@ SaverInhibitView::SaverInhibitView(BMessage* archive)
 SaverInhibitView::~SaverInhibitView()
 {
 	_CloseCustomWindow();
+	_CloseDelayWindow();
 	_StopTicker();
+	// Quit restore is immediate: it never waits out a pending
+	// release delay.
+	fReleasePending = false;
 	if (fInhibiting)
 		_StopInhibit();
 }
@@ -263,12 +296,15 @@ SaverInhibitView::_Init()
 	SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 
 	fAudioToggleOn = false;
+	fReleaseDelaySeconds = 60;
 	fTimedActive = false;
 	fDeadline = 0;
 	fAudioConnected = false;
 	fTickCount = 0;
 	fInhibiting = false;
 	fOriginalTimeFade = 0;
+	fReleasePending = false;
+	fReleaseDeadline = 0;
 	fStartupChecked = false;
 	fTickerThread = -1;
 	fStopTicker = false;
@@ -313,6 +349,7 @@ SaverInhibitView::DetachedFromWindow()
 {
 	_StopTicker();
 	_CloseCustomWindow();
+	_CloseDelayWindow();
 	BView::DetachedFromWindow();
 }
 
@@ -370,8 +407,30 @@ SaverInhibitView::MessageReceived(BMessage* message)
 			break;
 		}
 		case kMsgInhibitCancel:
+			// Manual cancel is immediate: it drops the timed
+			// condition, discards any pending delayed release,
+			// and restores right away unless the audio condition
+			// is still holding on its own.
 			fTimedActive = false;
-			_Reconcile();
+			fReleasePending = false;
+			if (fInhibiting && !(fAudioToggleOn && fAudioConnected))
+				_StopInhibit();
+			else
+				_Reconcile();
+			break;
+
+		case kMsgSetReleaseDelay:
+		{
+			int32 seconds = -1;
+			if (message->FindInt32("seconds", &seconds) == B_OK
+				&& seconds >= 0 && seconds <= 24 * 3600) {
+				fReleaseDelaySeconds = seconds;
+				_SaveOwnSettings();
+			}
+			break;
+		}
+		case kMsgDelayCustomRequest:
+			_OpenDelayWindow();
 			break;
 
 		case kMsgAudioToggle:
@@ -395,6 +454,7 @@ SaverInhibitView::MessageReceived(BMessage* message)
 
 		case kMsgCustomCloseRequest:
 			_CloseCustomWindow();
+			_CloseDelayWindow();
 			break;
 
 		case kMsgTick:
@@ -476,6 +536,15 @@ SaverInhibitView::_Tick()
 		fAudioConnected = false;
 
 	_Reconcile();
+
+	// A pending delayed release whose conditions stayed dropped
+	// completes here. (_Reconcile above has already cancelled the
+	// pending state if a condition re-engaged this tick.)
+	if (fReleasePending && system_time() >= fReleaseDeadline) {
+		fReleasePending = false;
+		if (fInhibiting)
+			_StopInhibit();
+	}
 }
 
 
@@ -486,10 +555,27 @@ void
 SaverInhibitView::_Reconcile()
 {
 	bool want = fTimedActive || (fAudioToggleOn && fAudioConnected);
-	if (want && !fInhibiting)
-		_StartInhibit();
-	else if (!want && fInhibiting)
-		_StopInhibit();
+	if (want) {
+		// A condition is holding (again): any pending delayed
+		// release is cancelled.
+		fReleasePending = false;
+		if (!fInhibiting)
+			_StartInhibit();
+	} else if (fInhibiting) {
+		// Automatic release waits out the release delay. The idle
+		// time accumulated during inhibition is already far past
+		// the user's timefade, so restoring now would fire the
+		// saver instantly; lingering gives the user a fresh grace
+		// period instead. The deadline is set once, when the last
+		// condition first drops.
+		if (fReleaseDelaySeconds <= 0)
+			_StopInhibit();
+		else if (!fReleasePending) {
+			fReleasePending = true;
+			fReleaseDeadline = system_time()
+				+ (bigtime_t)fReleaseDelaySeconds * 1000000LL;
+		}
+	}
 }
 
 
@@ -567,6 +653,11 @@ SaverInhibitView::_LoadOwnSettings()
 	settings.FindBool("audio", &fAudioToggleOn);
 	settings.FindBool("inhibiting", &fInhibiting);
 	settings.FindInt32("originalFade", &fOriginalTimeFade);
+	if (settings.FindInt32("releaseDelay", &fReleaseDelaySeconds)
+			!= B_OK)
+		fReleaseDelaySeconds = 60;
+	if (fReleaseDelaySeconds < 0)
+		fReleaseDelaySeconds = 0;
 }
 
 
@@ -577,6 +668,7 @@ SaverInhibitView::_SaveOwnSettings()
 	settings.AddBool("audio", fAudioToggleOn);
 	settings.AddBool("inhibiting", fInhibiting);
 	settings.AddInt32("originalFade", fOriginalTimeFade);
+	settings.AddInt32("releaseDelay", fReleaseDelaySeconds);
 	if (fInhibiting)
 		settings.AddInt64("deadlineReal", real_time_clock());
 
@@ -676,7 +768,17 @@ SaverInhibitView::_ShowMenu(BPoint where)
 	if (fInhibiting) {
 		status = "停止中";
 		bool hasDetail = false;
-		if (fTimedActive) {
+		if (fReleasePending) {
+			int64 remaining = (fReleaseDeadline - system_time())
+				/ 1000000LL;
+			if (remaining < 0)
+				remaining = 0;
+			char buffer[32];
+			snprintf(buffer, sizeof(buffer), "（解除まで あと %"
+				B_PRId64 "秒）", remaining);
+			status += buffer;
+			hasDetail = true;
+		} else if (fTimedActive) {
 			int64 remaining = (fDeadline - system_time()) / 1000000LL;
 			if (remaining < 0)
 				remaining = 0;
@@ -709,7 +811,7 @@ SaverInhibitView::_ShowMenu(BPoint where)
 	statusItem->SetEnabled(false);
 	menu->AddItem(statusItem);
 
-	if (fTimedActive) {
+	if (fInhibiting) {
 		menu->AddItem(new BMenuItem("今すぐ解除",
 			new BMessage(kMsgInhibitCancel)));
 	}
@@ -729,6 +831,40 @@ SaverInhibitView::_ShowMenu(BPoint where)
 		new BMessage(kMsgAudioToggle));
 	audioItem->SetMarked(fAudioToggleOn);
 	menu->AddItem(audioItem);
+
+	// Release delay submenu: exactly one preset is marked, or the
+	// custom entry when the value matches no preset.
+	BMenu* delayMenu = new BMenu("解除遅延");
+	static const struct {
+		const char* label;
+		int32 seconds;
+	} kDelayPresets[] = {
+		{ "即時", 0 },
+		{ "30秒", 30 },
+		{ "1分", 60 },
+		{ "3分", 180 },
+		{ "5分", 300 },
+	};
+	bool delayIsPreset = false;
+	for (size_t i = 0; i < sizeof(kDelayPresets)
+			/ sizeof(kDelayPresets[0]); i++) {
+		BMessage* message = new BMessage(kMsgSetReleaseDelay);
+		message->AddInt32("seconds", kDelayPresets[i].seconds);
+		BMenuItem* item = new BMenuItem(kDelayPresets[i].label,
+			message);
+		if (fReleaseDelaySeconds == kDelayPresets[i].seconds) {
+			item->SetMarked(true);
+			delayIsPreset = true;
+		}
+		delayMenu->AddItem(item);
+	}
+	delayMenu->AddSeparatorItem();
+	BMenuItem* delayCustom = new BMenuItem("時間を指定…",
+		new BMessage(kMsgDelayCustomRequest));
+	delayCustom->SetMarked(!delayIsPreset);
+	delayMenu->AddItem(delayCustom);
+	delayMenu->SetTargetForItems(this);
+	menu->AddItem(delayMenu);
 	menu->AddSeparatorItem();
 
 	menu->AddItem(new BMenuItem("Deskbarから削除",
@@ -738,6 +874,26 @@ SaverInhibitView::_ShowMenu(BPoint where)
 	ConvertToScreen(&where);
 	// Asynchronous Go: the menu deletes itself when done.
 	menu->Go(where, true, true, true);
+}
+
+
+static BPoint
+_PopupWhere(BView* view)
+{
+	BPoint where = view->ConvertToScreen(
+		BPoint(view->Bounds().left, view->Bounds().bottom));
+	BScreen screen;
+	BRect screenFrame = screen.Frame();
+	const float kWindowHeight = 80.0f;
+	if (where.y > screenFrame.Height() / 2.0f)
+		where.y -= kWindowHeight + view->Bounds().Height() + 2.0f;
+	else
+		where.y += 2.0f;
+	if (where.x + 232.0f > screenFrame.Width())
+		where.x = screenFrame.Width() - 234.0f;
+	if (where.x < 0.0f)
+		where.x = 0.0f;
+	return where;
 }
 
 
@@ -752,21 +908,9 @@ SaverInhibitView::_OpenCustomWindow()
 		return;
 	}
 
-	BPoint where = ConvertToScreen(BPoint(Bounds().left, Bounds().bottom));
-	BScreen screen;
-	BRect screenFrame = screen.Frame();
-	const float kWindowHeight = 80.0f;
-	if (where.y > screenFrame.Height() / 2.0f)
-		where.y -= kWindowHeight + Bounds().Height() + 2.0f;
-	else
-		where.y += 2.0f;
-	if (where.x + 232.0f > screenFrame.Width())
-		where.x = screenFrame.Width() - 234.0f;
-	if (where.x < 0.0f)
-		where.x = 0.0f;
-
 	BMessenger target(this, Window());
-	fCustomWindow = new CustomMinutesWindow(where, target);
+	fCustomWindow = new CustomMinutesWindow(_PopupWhere(this), target,
+		"時間を指定", kMsgInhibitTimed, "minutes", 1, 10080);
 	fCustomWindow->Show();
 }
 
@@ -780,5 +924,36 @@ SaverInhibitView::_CloseCustomWindow()
 	if (fCustomWindow->Lock()) {
 		fCustomWindow->Quit();
 		fCustomWindow = NULL;
+	}
+}
+
+
+void
+SaverInhibitView::_OpenDelayWindow()
+{
+	if (fDelayWindow != NULL) {
+		if (fDelayWindow->Lock()) {
+			fDelayWindow->Activate();
+			fDelayWindow->Unlock();
+		}
+		return;
+	}
+
+	BMessenger target(this, Window());
+	fDelayWindow = new CustomMinutesWindow(_PopupWhere(this), target,
+		"解除遅延を指定", kMsgSetReleaseDelay, "seconds", 60, 1440);
+	fDelayWindow->Show();
+}
+
+
+void
+SaverInhibitView::_CloseDelayWindow()
+{
+	if (fDelayWindow == NULL)
+		return;
+
+	if (fDelayWindow->Lock()) {
+		fDelayWindow->Quit();
+		fDelayWindow = NULL;
 	}
 }

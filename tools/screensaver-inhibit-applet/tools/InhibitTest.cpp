@@ -8,7 +8,12 @@
  * restore paths) can be exercised from a shell script:
  *
  *   InhibitTest [--audio-on|--audio-off] [--timed <minutes>]
+ *               [--delay <sec>] [--print-every <sec>]
  *               [--cancel-at <sec>] [--kill-at <sec>] [--wait <sec>]
+ *
+ * --delay sets the applet's release delay (seconds) together with
+ * the other start actions. --print-every prints the timefade every
+ * N seconds until --wait elapses (for watching a delayed release).
  *
  * Actions are applied about 1 second after start (once the view is
  * attached); --cancel-at / --kill-at are absolute seconds from
@@ -40,7 +45,11 @@ struct Plan {
 	BWindow*			window;
 	bigtime_t			start;
 	int32				audio;		// 0 = leave, 1 = on, 2 = off
+	int32				audioOffAt;	// seconds, -1 = none
+	int32				audioOnAt;	// seconds, -1 = none
 	int32				timed;		// minutes, -1 = none
+	int32				delay;		// seconds, -1 = none
+	int32				printEvery;	// seconds, 0 = off
 	int32				cancelAt;	// seconds, -1 = none
 	int32				killAt;		// seconds, -1 = none
 	int32				wait;		// seconds
@@ -104,6 +113,15 @@ _PlanThread(void* data)
 	Plan* plan = (Plan*)data;
 
 	_SleepUntil(plan, 1);
+	if (plan->delay >= 0) {
+		BMessage delay(kMsgSetReleaseDelay);
+		delay.AddInt32("seconds", plan->delay);
+		_Send(plan, delay);
+		char buffer[64];
+		snprintf(buffer, sizeof(buffer), "sent release delay %"
+			B_PRId32 " s", plan->delay);
+		_Log(plan, buffer);
+	}
 	if (plan->audio != 0) {
 		BMessage toggle(kMsgAudioToggle);
 		toggle.AddBool("on", plan->audio == 1);
@@ -123,6 +141,26 @@ _PlanThread(void* data)
 	snooze(300 * 1000);
 	_PrintTimeFade(plan);
 
+	if (plan->audioOffAt > 0) {
+		_SleepUntil(plan, plan->audioOffAt);
+		BMessage toggle(kMsgAudioToggle);
+		toggle.AddBool("on", false);
+		_Send(plan, toggle);
+		_Log(plan, "sent audio toggle OFF (scheduled)");
+		snooze(300 * 1000);
+		_PrintTimeFade(plan);
+	}
+
+	if (plan->audioOnAt > 0) {
+		_SleepUntil(plan, plan->audioOnAt);
+		BMessage toggle(kMsgAudioToggle);
+		toggle.AddBool("on", true);
+		_Send(plan, toggle);
+		_Log(plan, "sent audio toggle ON (scheduled)");
+		snooze(300 * 1000);
+		_PrintTimeFade(plan);
+	}
+
 	if (plan->cancelAt > 0) {
 		_SleepUntil(plan, plan->cancelAt);
 		BMessage cancel(kMsgInhibitCancel);
@@ -138,6 +176,16 @@ _PlanThread(void* data)
 		raise(SIGKILL);
 	}
 
+	if (plan->printEvery > 0) {
+		int32 t = (int32)((system_time() - plan->start) / 1000000LL)
+			+ plan->printEvery;
+		while (t < plan->wait) {
+			_SleepUntil(plan, t);
+			_PrintTimeFade(plan);
+			t += plan->printEvery;
+		}
+	}
+
 	_SleepUntil(plan, plan->wait);
 	_PrintTimeFade(plan);
 	_Log(plan, "quitting normally");
@@ -151,7 +199,11 @@ main(int argc, char** argv)
 {
 	Plan plan;
 	plan.audio = 0;
+	plan.audioOffAt = -1;
+	plan.audioOnAt = -1;
 	plan.timed = -1;
+	plan.delay = -1;
+	plan.printEvery = 0;
 	plan.cancelAt = -1;
 	plan.killAt = -1;
 	plan.wait = 10;
@@ -161,8 +213,16 @@ main(int argc, char** argv)
 			plan.audio = 1;
 		else if (strcmp(argv[i], "--audio-off") == 0)
 			plan.audio = 2;
+		else if (strcmp(argv[i], "--audio-off-at") == 0 && i + 1 < argc)
+			plan.audioOffAt = atoi(argv[++i]);
+		else if (strcmp(argv[i], "--audio-on-at") == 0 && i + 1 < argc)
+			plan.audioOnAt = atoi(argv[++i]);
 		else if (strcmp(argv[i], "--timed") == 0 && i + 1 < argc)
 			plan.timed = atoi(argv[++i]);
+		else if (strcmp(argv[i], "--delay") == 0 && i + 1 < argc)
+			plan.delay = atoi(argv[++i]);
+		else if (strcmp(argv[i], "--print-every") == 0 && i + 1 < argc)
+			plan.printEvery = atoi(argv[++i]);
 		else if (strcmp(argv[i], "--cancel-at") == 0 && i + 1 < argc)
 			plan.cancelAt = atoi(argv[++i]);
 		else if (strcmp(argv[i], "--kill-at") == 0 && i + 1 < argc)
@@ -171,7 +231,9 @@ main(int argc, char** argv)
 			plan.wait = atoi(argv[++i]);
 		else {
 			fprintf(stderr, "usage: %s [--audio-on|--audio-off] "
-				"[--timed <minutes>] [--cancel-at <sec>] "
+				"[--audio-off-at <sec>] [--audio-on-at <sec>] "
+				"[--timed <minutes>] [--delay <sec>] "
+				"[--print-every <sec>] [--cancel-at <sec>] "
 				"[--kill-at <sec>] [--wait <sec>]\n", argv[0]);
 			return 1;
 		}
