@@ -69,6 +69,59 @@ is 1」「button switch is 1」が出ればファームの受理が確定する�
 読み戻しが古い値のままなら、ファームが Feature を黙殺している
 ことがログだけで分かる。
 
+## 続編 (0003): ITE ファームの Feature フレーミング
+
+0002 の読み戻しは当初「report 3 / 5 could not be read back」で
+全滅し、モードも実効していないように見えた。転送レベルでログを
+取ったところ (0003-usb-hid-feature-report-framing.patch):
+
+- SET_REPORT は両レポートとも転送成功 (No error、実長一致)、
+  データ内容も仕様通りだった
+- GET_REPORT は両レポートとも **Device data overrun** で失敗。
+  要求長より1バイト多く返そうとしていた
+- 要求長を +1 すると GET が通り、生バイトは両レポートとも
+  **[0x03, ペイロード…]**。先頭バイトはレポート ID ではなく
+  レポート種別 (Feature=3) で、ID 5 のレポートでも 0x03
+- その状態で読むと Device Mode は 0 のまま。SET 値 1 を送る
+  診断でも GET の先頭バイトは 0x03 不変で、モードも 0 不変。
+  **このファームは制御転送のデータ相を [種別バイト, ペイロード…]
+  でフレーミングしており、SET 側も先頭バイトを読み飛ばす**ため、
+  ペイロードだけ送る従来形式では値が1バイトずれて届かず、
+  ファームは黙って旧値を保っていた、が確定した
+
+修正 (usb_hid/HIDDevice.cpp のみ):
+
+- `SendReport()`: Feature レポート (ID != 0) は先頭にレポート
+  種別バイトを付け、ペイロードを後ろに送る (長さは ReportSize+1、
+  64バイトに収まる範囲)
+- `ReceiveReport()`: 要求長を +1 し、先頭バイト付きで返って
+  きたら剥がしてから SetReport する
+- 併せて Feature の SET/GET に転送レベルログ (wValue・長さ・
+  成否・実長・先頭バイト) を残した
+
+結果 (再起動後の syslog): SET id 3 が長さ3・データ
+`03 03 00` で送られ、読み戻しが `03 03 00` となり
+**「touchpad: device mode is 3, set to 3」「surface switch
+is 1」「button switch is 1」** が出た。ファームの受理が初めて
+ログで確定した。残る確認は、パッドに触れたときにレポート4が
+流れタッチパッド watcher の時間が増えることと、二本指
+スクロール／タップの実ジェスチャ (本人の手) のみ。
+
+### 0003 の投入物 (2027-01-03)
+
+- ビルド: cfy7 ツリーで `jam -q usb_hid i2c_hid` (i2c_hid も
+  共有変更なしで通ることを確認。0003 は usb_hid のみ)
+- バイナリ md5 `20a7c8f79549488c9f15e99db88b2d30` を
+  non-packaged の同パスに rename で設置
+- 旧ビルドは実機に世代別バックアップ: 0002 ビルド
+  `~/usb_hid-handler-v2.bak`、転送ログ版 (43e9b65f…)
+  `~/usb_hid-handler-v3.bak`、GET +1 版 (c1626ee1…)
+  `~/usb_hid-handler-v4.bak`、モード診断版 (b5cde9c4…)
+  `~/usb_hid-handler-v5.bak`
+- 診断の過程で一時的に変えた kTouchpadDeviceMode は 3 に
+  戻してあり、最終ツリーの TouchpadProtocolHandler.cpp は
+  0002 の状態とバイト単位で同一
+
 ## 投入物 (2027-01-02、実機 hrev60072+5490)
 
 - ビルド: cfy7 ツリーで `jam -q usb_hid`

@@ -1,0 +1,103 @@
+diff --git a/src/add-ons/kernel/drivers/input/usb_hid/HIDDevice.cpp b/src/add-ons/kernel/drivers/input/usb_hid/HIDDevice.cpp
+--- a/src/add-ons/kernel/drivers/input/usb_hid/HIDDevice.cpp
++++ b/src/add-ons/kernel/drivers/input/usb_hid/HIDDevice.cpp
+@@ -396,12 +396,45 @@
+ 			break;
+ 	}
+ 
+-	size_t actualLength;
+-	return gUSBModule->send_request(fDevice,
++	// Some firmwares frame the control transfer data phase of
++	// feature reports with a leading byte, the same byte they put
++	// in front of GET_REPORT replies (see ReceiveReport()). Send
++	// the report type as that byte and the payload behind it, or
++	// such a device silently keeps the old feature values.
++	uint8 *sendBuffer = report->CurrentReport();
++	size_t sendLength = report->ReportSize();
++	uint8 prefixedBuffer[64];
++	if (reportType == 3 && report->ID() != 0
++		&& sendLength + 1 <= sizeof(prefixedBuffer)) {
++		prefixedBuffer[0] = reportType;
++		memcpy(prefixedBuffer + 1, sendBuffer, sendLength);
++		sendBuffer = prefixedBuffer;
++		sendLength++;
++	}
++
++	size_t actualLength = 0;
++	status_t status = gUSBModule->send_request(fDevice,
+ 		USB_REQTYPE_INTERFACE_OUT | USB_REQTYPE_CLASS,
+ 		B_USB_REQUEST_HID_SET_REPORT, (reportType << 8) | report->ID(),
+-		fInterfaceIndex, report->ReportSize(), report->CurrentReport(),
++		fInterfaceIndex, sendLength, sendBuffer,
+ 		&actualLength);
++	if (reportType == 3) {
++		// Transfer-level trace of feature sends, so the syslog shows
++		// exactly what went on the wire for the touchpad mode switch
++		// and whether the device took all of it.
++		uint8 *data = sendBuffer;
++		size_t size = sendLength;
++		TRACE_ALWAYS("feature set: id %u wValue 0x%04x interface %u "
++			"length %u -> %s actual %u data %02x %02x %02x %02x\n",
++			report->ID(), (reportType << 8) | report->ID(),
++			(uint32)fInterfaceIndex, (uint32)size, strerror(status),
++			(uint32)actualLength,
++			data != NULL && size > 0 ? data[0] : 0,
++			data != NULL && size > 1 ? data[1] : 0,
++			data != NULL && size > 2 ? data[2] : 0,
++			data != NULL && size > 3 ? data[3] : 0);
++	}
++	return status;
+ }
+ 
+ 
+@@ -431,16 +464,32 @@
+ 		return B_NOT_SUPPORTED;
+ 
+ 	size_t reportSize = report->ReportSize();
+-	uint8 *buffer = (uint8 *)malloc(reportSize);
++	// Some firmwares put a leading byte in front of the control
++	// transfer data phase as well (the report type, on the ITE
++	// touchpad). Ask for one extra byte so such a reply does not
++	// overrun the transfer; the leading byte is stripped below.
++	size_t bufferSize = reportSize;
++	if (report->ID() != 0)
++		bufferSize++;
++	uint8 *buffer = (uint8 *)malloc(bufferSize);
+ 	if (buffer == NULL)
+ 		return B_NO_MEMORY;
+-	memset(buffer, 0, reportSize);
++	memset(buffer, 0, bufferSize);
+ 
+-	size_t actualLength;
++	size_t actualLength = 0;
+ 	status_t result = gUSBModule->send_request(fDevice,
+ 		USB_REQTYPE_INTERFACE_IN | USB_REQTYPE_CLASS,
+ 		B_USB_REQUEST_HID_GET_REPORT, (reportType << 8) | report->ID(),
+-		fInterfaceIndex, reportSize, buffer, &actualLength);
++		fInterfaceIndex, bufferSize, buffer, &actualLength);
++	TRACE_ALWAYS("feature get: id %u wValue 0x%04x interface %u "
++		"length %u -> %s actual %u data %02x %02x %02x %02x\n",
++		report->ID(), (reportType << 8) | report->ID(),
++		(uint32)fInterfaceIndex, (uint32)reportSize, strerror(result),
++		(uint32)actualLength,
++		reportSize > 0 ? buffer[0] : 0,
++		reportSize > 1 ? buffer[1] : 0,
++		reportSize > 2 ? buffer[2] : 0,
++		reportSize > 3 ? buffer[3] : 0);
+ 	if (result != B_OK) {
+ 		free(buffer);
+ 		return result;
+@@ -448,7 +497,12 @@
+ 
+ 	free(fReceivedReport);
+ 	fReceivedReport = buffer;
+-	report->SetReport(B_OK, buffer, actualLength);
++	if (report->ID() != 0 && actualLength == reportSize + 1) {
++		// The firmware sent a leading byte in front of the
++		// payload; the report data of this stack does not.
++		report->SetReport(B_OK, buffer + 1, actualLength - 1);
++	} else
++		report->SetReport(B_OK, buffer, actualLength);
+ 	return B_OK;
+ }
+ 
