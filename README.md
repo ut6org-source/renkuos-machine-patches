@@ -64,6 +64,9 @@ PortaBook の ACPI ID 追加は、該当コントローラが無いマシンで�
 | KING JIM PortaBook XMC10 | [intel-extreme-cherryview-ids](portabook/intel-extreme-cherryview-ids/) ― intel_extreme / intel_gart の Cherryview ID 有効化（ネイティブ表示） | 実機検証済み（2026-12-30、1280×768 表示を目視確認。加速の実効は未監査） |
 | `portabook/intel-extreme-pmic-backlight/` | Crystal Cove PMIC (INT33FD) 経由の輝度制御。ユーザー立会いで目視確認済み | 検証済み |
 | `portabook/cherryview-gpio-gmmr/` | Cherry Trail GPIO の GMMR リージョンハンドラ（INT33FF）。\_PTS が完走し電源断が効くようになった | 検証済み |
+| 富士通 ARROWS Tab Q508/SE (FARQ18011) | [intel-lpe-rt5672-audio](arrows-q508/intel-lpe-rt5672-audio/) ― PortaBook のパッチを共有し内蔵オーディオ (RT5672) を有効化。前提として pch-i2c-808622c1 も必要 | 実機検証済み（2027-01-02、テスト音を耳で確認） |
+| 富士通 ARROWS Tab Q508/SE (FARQ18011) | [intel-extreme-cherryview-ids](arrows-q508/intel-extreme-cherryview-ids/) ― PortaBook のパッチを共有しネイティブ表示を有効化 | 実機検証済み（2027-01-02） |
+| 富士通 ARROWS Tab Q508/SE (FARQ18011) | [intel-extreme-pmic-backlight](arrows-q508/intel-extreme-pmic-backlight/) ― PortaBook 0003 を共有。accelerant 側も含めて入れるのが要点 | 実機検証済み（2027-01-02、キーボードの輝度キーで確認） |
 
 ## 補助ツール
 
