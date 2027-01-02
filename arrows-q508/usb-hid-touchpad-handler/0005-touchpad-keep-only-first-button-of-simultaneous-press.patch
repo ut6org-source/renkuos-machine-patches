@@ -1,0 +1,46 @@
+diff --git a/src/add-ons/kernel/drivers/input/hid_shared/TouchpadProtocolHandler.cpp b/src/add-ons/kernel/drivers/input/hid_shared/TouchpadProtocolHandler.cpp
+--- a/src/add-ons/kernel/drivers/input/hid_shared/TouchpadProtocolHandler.cpp
++++ b/src/add-ons/kernel/drivers/input/hid_shared/TouchpadProtocolHandler.cpp
+@@ -53,6 +53,7 @@
+ 	fFrameCount(0),
+ 	fFrameRemaining(0),
+ 	fFrameButtons(0),
++	fRawButtons(0),
+ 	fFramePressure(0),
+ 	fLastReportTime(0),
+ 	fStaleReleases(0),
+@@ -548,6 +549,23 @@
+ 			if (read_item(fButtons[i], pressed) && (pressed & 1) != 0)
+ 				fFrameButtons |= 1 << i;
+ 		}
++
++		if (fFrameButtons != fRawButtons) {
++			TRACE_ALWAYS("touchpad: raw buttons 0x%" B_PRIx32 "\n",
++				fFrameButtons);
++			fRawButtons = fFrameButtons;
++		}
++
++		// Pressing the whole pad can engage several of its buttons
++		// at once. That is one press, not a chord of buttons: keep
++		// only the first button, so the press is not also delivered
++		// as a click of the other buttons.
++		if ((fFrameButtons & (fFrameButtons - 1)) != 0) {
++			uint32 first = 1;
++			while ((fFrameButtons & first) == 0)
++				first <<= 1;
++			fFrameButtons = first;
++		}
+ 	}
+ 
+ 	uint32 records = min_c(fFrameRemaining, fFingerItemCount);
+diff --git a/src/add-ons/kernel/drivers/input/hid_shared/TouchpadProtocolHandler.h b/src/add-ons/kernel/drivers/input/hid_shared/TouchpadProtocolHandler.h
+--- a/src/add-ons/kernel/drivers/input/hid_shared/TouchpadProtocolHandler.h
++++ b/src/add-ons/kernel/drivers/input/hid_shared/TouchpadProtocolHandler.h
+@@ -83,6 +83,7 @@
+ 			uint32				fFrameCount;
+ 			uint32				fFrameRemaining;
+ 			uint32				fFrameButtons;
++			uint32				fRawButtons;
+ 			uint8				fFramePressure;
+ 
+ 			TouchpadContactTracker fTracker;

@@ -159,6 +159,49 @@ syslog の "touchpad: report 4, ..." 行に出るボタン数が、本機
   実機の `~/usb_hid-handler-v6.bak` にバックアップ
 - クリックの左右が正しいかは本人の手で確認
 
+## 続編 (0005): 同時押しは最下位ボタンだけを届ける
+
+0004 で左右は直ったが、2本指で押し込んでスクロールしようと
+すると右クリックメニューが出る症状は残った (ユーザー報告:
+メニューは「触れた瞬間」に出て、左クリックも同時にされて
+いる気がする)。
+
+入力経路を全読みし、保存済み設定 (finger_click=false、
+software_button_areas=false) を復号して確認した結果、右
+クリックを出し得る経路は物理ボタンの素通しだけだった
+(TOUCHPAD-LOG §12)。機構はこうだ: 2本指でパッド全体を
+押し込むとクリックバーの左右スイッチ (Button 2 / Button 3)
+が**両方**入り、0004 の振り直しで LEFT|RIGHT (0x03) の
+1イベントとして届く。右 bit でメニューが出て、左 bit で
+左クリックも同時に発生する。ボタンが押されている間は
+movement_maker がスクロールを拒否するため、押し込み
+スクロールも成立しない。
+
+修正 (0005-touchpad-keep-only-first-button-of-simultaneous-press.patch、
+`hid_shared/TouchpadProtocolHandler.{cpp,h}`):
+
+- `_ParseReport` でフレームのボタンマスクを組んだ直後、
+  複数 bit が同時に立っていたら最下位 bit だけを残す
+  (両押し = パッド全体の押し込み = 左クリック扱い)。
+  右側だけの単独押しは高位 bit のみが立つので右クリックの
+  まま壊れない。usb_hid / i2c_hid 共有のハンドラ側で直す
+  ため両バスに効く
+- 併せて、生マスクの変化時に `touchpad: raw buttons 0x…`
+  をログに残す (抑制前の値)。1本指押し込みで 0x01、2本指
+  押し込みで 0x03 が出れば両 bit 説の裏が取れる
+
+### 0005 の投入物 (2027-01-03)
+
+- ビルド: cfy7 ツリーで `jam -q usb_hid i2c_hid` 成功
+- バイナリ md5 `b35b47ae5e7298b8103dd7bfeeaee674` を
+  non-packaged の同パスに rename で設置
+- 旧ビルド (0004、md5 `c713a6eef445210e14711ab8a21f61d3`) は
+  実機の `~/usb_hid-handler-v7.bak` にバックアップ
+- 再起動後の syslog で `device mode is 3, set to 3` /
+  `surface switch is 1` / `button switch is 1` と
+  `input/touchpad/usb/0` の公開を確認
+- 2本指押し込みの挙動 (メニューが出ないこと) は本人の手で確認
+
 ## 投入物 (2027-01-02、実機 hrev60072+5490)
 
 - ビルド: cfy7 ツリーで `jam -q usb_hid`
