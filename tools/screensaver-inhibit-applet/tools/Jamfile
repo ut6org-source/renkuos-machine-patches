@@ -1,0 +1,17 @@
+SubDir HAIKU_TOP src apps saverinhibittools ;
+
+Application InhibitTest :
+	InhibitTest.cpp
+	SaverInhibitView.cpp
+	: be media [ TargetLibsupc++ ]
+;
+
+Application AudioHold :
+	AudioHold.cpp
+	: be media [ TargetLibsupc++ ]
+;
+
+Application MediaProbe :
+	MediaProbe.cpp
+	: be media [ TargetLibsupc++ ]
+;

@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src apps saverinhibitapplet ;
+
+Application SaverInhibit :
+	SaverInhibit.cpp
+	SaverInhibitView.cpp
+	: be media [ TargetLibsupc++ ]
+	: SaverInhibit.rdef
+;
