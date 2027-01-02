@@ -75,6 +75,7 @@ PortaBook の ACPI ID 追加は、該当コントローラが無いマシンで�
 | ツール | 内容 |
 |---|---|
 | [tools/deskbar-brightness-applet](tools/deskbar-brightness-applet/) ― BrightnessApplet | Deskbar トレイ常駐の輝度調整アプレット。クリックでスライダ、ホイールで段階変更。`BScreen` の輝度 API を使う汎用アプリで、機種固有パッチではない（PortaBook では PMIC 輝度パッチ 0003 の経路に乗る）。ビルド済み・実機表示確認はこれから |
+| [tools/screensaver-inhibit-applet](tools/screensaver-inhibit-applet/) ― SaverInhibit | スクリーンセーバの起動を抑止する Deskbar アプレット。Haiku に抑止 API が無いため `ScreenSaver_settings` の timefade をインプレースで書き換える方式。時間指定の抑止（30分／1時間／カスタム、残り時間表示、今すぐ解除）、音声再生中の自動抑止トグル、v1.1 で自動解除時の遅延（即時／30秒／1分／3分／5分／カスタム）を追加（抑止中に溜まった無操作時間で解除直後にセーバが即発動する問題への対策）。VersaPro 実機で検証済み |
 | [tools/brightness-screensaver](tools/brightness-screensaver/) ― BrightnessSaver | バックライトを落とすスクリーンセーバモジュール。Haiku のブランカは輝度に触らないため黒画面でもバックライトが点いたままになる穴を、`BScreen` だけで塞ぐ。v3: カウントダウン表示（キャプチャした画面の上に大きな数字）・輝度フェード（専用スレッドで8ms刻み、実測249段/2秒）・ブラウン管風オフエフェクト（なし／消える時だけ、速度調整可、実測約22–28fps）、解除時は即時復元。CRT のつく側エフェクトは標準ブランカの制約で実装不可と実機検証で確定し、v3 で選択肢を削除。VersaPro 実機で読み戻し検証済み、目視確認はこれから |
 
 ## 動作確認ビルド
