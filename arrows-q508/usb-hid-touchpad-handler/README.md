@@ -42,6 +42,33 @@ usb_hid 側の2点だけ (i2c_hid 側 Jamfile のコメントが両方を明示�
 存在しない。副次効果として、マウスモードのファーム製タップは
 止まり、OS 側のタップ挙動に置き換わる。
 
+## 続編 (0002): モード切替の実効確認とスイッチ有効化
+
+0001 で有効化はできた (syslog に "touchpad: report 4, ..."、
+`input/touchpad/usb/0` 公開、input_server のタッチパッド分類も成立)
+が、レポート4が1フレームも届かず、タッチパッド watcher の消費時間は
+ゼロのままだった。切り分けの結果、ファーム側でモード切替が実効して
+いない (仮説α) が確定したため、次を追加した
+(0002-touchpad-switch-on-surface-and-button-and-verify-mode.patch):
+
+- `hid_shared/TouchpadProtocolHandler::_SetDeviceMode`: 対象 Feature
+  レポート (Device Mode / Surface Switch / Button Switch を含むもの)
+  について、送信前に現在値を読み (変更しない項目を 0 で潰さない)、
+  Device Mode と併せて **Surface Switch / Button Switch を 1 に
+  設定**し、送信後に **GET_FEATURE で読み戻して実値を syslog に
+  残す**。PTP ではスイッチが切れているとコンタクトもボタンも
+  報告されない仕様で、i2c_hid のコンストラクタには同種の有効化が
+  既にある (Goodix 27c6:01e0 の前例)。usb_hid には無かった
+- `usb_hid/HIDDevice::ReceiveReport()` を新設 (GET_REPORT、
+  レポート実型で wValue を組む)。i2c_hid には同名メソッドを
+  既存の `_FetchFeatureReport()` のラッパとして追加し、共有コードが
+  両バスでコンパイルできるようにした
+
+再起動後の syslog で「device mode is 3, set to 3」「surface switch
+is 1」「button switch is 1」が出ればファームの受理が確定する。
+読み戻しが古い値のままなら、ファームが Feature を黙殺している
+ことがログだけで分かる。
+
 ## 投入物 (2027-01-02、実機 hrev60072+5490)
 
 - ビルド: cfy7 ツリーで `jam -q usb_hid`
@@ -55,10 +82,24 @@ usb_hid 側の2点だけ (i2c_hid 側 Jamfile のコメントが両方を明示�
   usb_hid は元々無かったので、戻す場合は non-packaged 側の2点を
   消すだけ
 
+### 0002 の投入物 (2027-01-03)
+
+- ビルド: cfy7 ツリーで `jam -q usb_hid i2c_hid` (i2c_hid も共有変更で
+  コンパイルが通ることを確認)
+- バイナリ md5 `5b2d9d34877668dce5b7dd51eaf41706` (132563 バイト) を
+  non-packaged の同パスに rename で設置
+- 旧ビルド (0001、md5 `171ad314c0fc2fb335fdd0fb9546ee98`) は実機の
+  `~/usb_hid-handler-v1.bak` にバックアップ
+- **再起動は未実施** (ユーザーの go-ahead 待ち)
+
 ## 検証 (再起動後に確認する事項)
 
 - syslog に "touchpad: report 4, ..." の行が出る
   (ITE Device(8910) がモード切替を受理した証拠)
+- 0002 以降は読み戻し行も出る: "touchpad: device mode is 3, set to 3"、
+  "touchpad: surface switch is 1"、"touchpad: button switch is 1"
+- パッドに触れたとき「USB Touchpad 1 watcher」の UTime/KTime が
+  増えること (0001 では 0/52 で完全凍結していた)
 - `/dev/input/touchpad/usb/0` が公開される
 - 切替後、パッドの Mouse コレクション (レポート ID 1) が黙ること
   (黙らないと素のマウスと二重に動く)

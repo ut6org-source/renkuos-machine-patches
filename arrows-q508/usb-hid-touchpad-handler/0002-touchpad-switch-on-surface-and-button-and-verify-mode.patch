@@ -1,0 +1,218 @@
+diff --git a/src/add-ons/kernel/drivers/input/hid_shared/TouchpadProtocolHandler.cpp b/src/add-ons/kernel/drivers/input/hid_shared/TouchpadProtocolHandler.cpp
+--- a/src/add-ons/kernel/drivers/input/hid_shared/TouchpadProtocolHandler.cpp
++++ b/src/add-ons/kernel/drivers/input/hid_shared/TouchpadProtocolHandler.cpp
+@@ -287,24 +287,79 @@
+ TouchpadProtocolHandler::_SetDeviceMode(HIDDevice& device, uint32 mode)
+ {
+ 	HIDParser& parser = device.Parser();
++	bool modeSet = false;
+ 	for (uint32 i = 0; i < parser.CountReports(HID_REPORT_TYPE_FEATURE); i++) {
+ 		HIDReport* report = parser.ReportAt(HID_REPORT_TYPE_FEATURE, i);
+-		HIDReportItem* deviceMode = report->FindItem(B_HID_USAGE_PAGE_DIGITIZER,
+-			B_HID_UID_DIG_DEVICE_MODE);
+-		if (deviceMode == NULL)
++		HIDReportItem* deviceMode = report->FindItem(
++			B_HID_USAGE_PAGE_DIGITIZER, B_HID_UID_DIG_DEVICE_MODE);
++		HIDReportItem* surfaceSwitch = report->FindItem(
++			B_HID_USAGE_PAGE_DIGITIZER, B_HID_UID_DIG_SURFACE_SWITCH);
++		HIDReportItem* buttonSwitch = report->FindItem(
++			B_HID_USAGE_PAGE_DIGITIZER, B_HID_UID_DIG_BUTTON_SWITCH);
++		if (deviceMode == NULL && surfaceSwitch == NULL
++			&& buttonSwitch == NULL) {
+ 			continue;
++		}
++
++		// Read the report as the device has it first, so the items this
++		// does not change are sent back with their current values, not
++		// with zeroes.
++		if (device.ReceiveReport(report) == B_OK) {
++			for (uint32 j = 0; j < report->CountItems(); j++) {
++				HIDReportItem* item = report->ItemAt(j);
++				if (item != NULL)
++					item->Extract();
++			}
++		}
++
++		if (deviceMode != NULL)
++			deviceMode->SetData(mode);
++		// A Precision Touchpad reports its contacts and the button only
++		// while its surface and button switches are on. Some devices
++		// take the mode switch but stay silent until they are on.
++		if (surfaceSwitch != NULL)
++			surfaceSwitch->SetData(1);
++		if (buttonSwitch != NULL)
++			buttonSwitch->SetData(1);
+ 
+-		deviceMode->SetData(mode);
+ 		status_t status = report->SendReport();
+ 		if (status != B_OK) {
+-			TRACE_ALWAYS("touchpad: setting the device mode failed: %s\n",
+-				strerror(status));
+-			return false;
++			if (deviceMode != NULL) {
++				TRACE_ALWAYS("touchpad: setting the device mode failed: "
++					"%s\n", strerror(status));
++				return false;
++			}
++			TRACE_ALWAYS("touchpad: setting the surface and button "
++				"switches failed: %s\n", strerror(status));
++			continue;
++		}
++		if (deviceMode != NULL)
++			modeSet = true;
++
++		// Read the report back, so the log shows what the device made
++		// of this: a device that silently keeps the old mode or the
++		// switches off will not report any contacts either.
++		if (device.ReceiveReport(report) != B_OK) {
++			TRACE_ALWAYS("touchpad: report %u could not be read back\n",
++				report->ID());
++			continue;
++		}
++		uint32 value;
++		if (deviceMode != NULL && read_item(deviceMode, value)) {
++			TRACE_ALWAYS("touchpad: device mode is %" B_PRIu32 ", set to "
++				"%" B_PRIu32 "\n", value, mode);
++		}
++		if (surfaceSwitch != NULL && read_item(surfaceSwitch, value)) {
++			TRACE_ALWAYS("touchpad: surface switch is %" B_PRIu32 "\n",
++				value);
++		}
++		if (buttonSwitch != NULL && read_item(buttonSwitch, value)) {
++			TRACE_ALWAYS("touchpad: button switch is %" B_PRIu32 "\n",
++				value);
+ 		}
+-		return true;
+ 	}
+ 
+-	return false;
++	return modeSet;
+ }
+ 
+ 
+diff --git a/src/add-ons/kernel/drivers/input/usb_hid/HIDDevice.cpp b/src/add-ons/kernel/drivers/input/usb_hid/HIDDevice.cpp
+--- a/src/add-ons/kernel/drivers/input/usb_hid/HIDDevice.cpp
++++ b/src/add-ons/kernel/drivers/input/usb_hid/HIDDevice.cpp
+@@ -37,6 +37,7 @@
+ 		fResetSent(false),
+ 		fTransferBufferSize(0),
+ 		fTransferBuffer(NULL),
++		fReceivedReport(NULL),
+ 		fParentCookie(-1),
+ 		fOpenCount(0),
+ 		fRemoved(false),
+@@ -287,6 +288,7 @@
+ 	}
+ 
+ 	free(fTransferBuffer);
++	free(fReceivedReport);
+ }
+ 
+ 
+@@ -403,6 +405,54 @@
+ }
+ 
+ 
++status_t
++HIDDevice::ReceiveReport(HIDReport *report)
++{
++	// The report type of the GET_REPORT command, mapped as in
++	// SendReport(). The report keeps the received data as its current
++	// report, in a buffer this device owns until the next receive.
++	uint8 reportType = 0;
++
++	switch (report->Type()) {
++		case HID_REPORT_TYPE_INPUT:
++			reportType = 1;
++			break;
++
++		case HID_REPORT_TYPE_OUTPUT:
++			reportType = 2;
++			break;
++
++		case HID_REPORT_TYPE_FEATURE:
++			reportType = 3;
++			break;
++	}
++
++	if (reportType == 0)
++		return B_NOT_SUPPORTED;
++
++	size_t reportSize = report->ReportSize();
++	uint8 *buffer = (uint8 *)malloc(reportSize);
++	if (buffer == NULL)
++		return B_NO_MEMORY;
++	memset(buffer, 0, reportSize);
++
++	size_t actualLength;
++	status_t result = gUSBModule->send_request(fDevice,
++		USB_REQTYPE_INTERFACE_IN | USB_REQTYPE_CLASS,
++		B_USB_REQUEST_HID_GET_REPORT, (reportType << 8) | report->ID(),
++		fInterfaceIndex, reportSize, buffer, &actualLength);
++	if (result != B_OK) {
++		free(buffer);
++		return result;
++	}
++
++	free(fReceivedReport);
++	fReceivedReport = buffer;
++	report->SetReport(B_OK, buffer, actualLength);
++	return B_OK;
++}
++
++
+ ProtocolHandler *
+ HIDDevice::ProtocolHandlerAt(uint32 index) const
+ {
+diff --git a/src/add-ons/kernel/drivers/input/usb_hid/HIDDevice.h b/src/add-ons/kernel/drivers/input/usb_hid/HIDDevice.h
+--- a/src/add-ons/kernel/drivers/input/usb_hid/HIDDevice.h
++++ b/src/add-ons/kernel/drivers/input/usb_hid/HIDDevice.h
+@@ -38,6 +38,7 @@
+ 			status_t			MaybeScheduleTransfer(HIDReport*);
+ 
+ 			status_t			SendReport(HIDReport *report);
++		status_t			ReceiveReport(HIDReport *report);
+ 
+ 			HIDParser &			Parser() { return fParser; }
+ 			ProtocolHandler *	ProtocolHandlerAt(uint32 index) const;
+@@ -68,6 +69,7 @@
+ 			bool				fResetSent;
+ 			size_t				fTransferBufferSize;
+ 			uint8 *				fTransferBuffer;
++			uint8 *				fReceivedReport;
+ 
+ 			int32				fParentCookie;
+ 			int32				fOpenCount;
+diff --git a/src/add-ons/kernel/drivers/input/i2c_hid/HIDDevice.cpp b/src/add-ons/kernel/drivers/input/i2c_hid/HIDDevice.cpp
+--- a/src/add-ons/kernel/drivers/input/i2c_hid/HIDDevice.cpp
++++ b/src/add-ons/kernel/drivers/input/i2c_hid/HIDDevice.cpp
+@@ -478,6 +478,18 @@
+ }
+ 
+ 
++status_t
++HIDDevice::ReceiveReport(HIDReport *report)
++{
++	// Only feature reports can be fetched. _FetchFeatureReport() leaves
++	// the data in the report as its current report.
++	if (report->Type() != HID_REPORT_TYPE_FEATURE)
++		return B_NOT_SUPPORTED;
++
++	return _FetchFeatureReport(report);
++}
++
++
+ ProtocolHandler *
+ HIDDevice::ProtocolHandlerAt(uint32 index) const
+ {
+diff --git a/src/add-ons/kernel/drivers/input/i2c_hid/HIDDevice.h b/src/add-ons/kernel/drivers/input/i2c_hid/HIDDevice.h
+--- a/src/add-ons/kernel/drivers/input/i2c_hid/HIDDevice.h
++++ b/src/add-ons/kernel/drivers/input/i2c_hid/HIDDevice.h
+@@ -37,6 +37,7 @@
+ 			status_t			MaybeScheduleTransfer(HIDReport *report);
+ 
+ 			status_t			SendReport(HIDReport *report);
++		status_t			ReceiveReport(HIDReport *report);
+ 
+ 			HIDParser &			Parser() { return fParser; }
+ 			ProtocolHandler *	ProtocolHandlerAt(uint32 index) const;
